@@ -207,9 +207,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 match = schedule_id
                 continue
         if not match:
-            raise vol.Invalid(
-                "Entity not found: {}".format(service.data[const.ATTR_ENTITY_ID])
-            )
+            message = "Entity not found: {}".format(service.data[const.ATTR_ENTITY_ID])
+            if service.return_response:
+                raise ServiceValidationError(message)
+            raise vol.Invalid(message)
         else:
             data = store.async_get_schedule(match)
             tags = coordinator.async_get_tags_for_schedule(data[const.ATTR_SCHEDULE_ID])

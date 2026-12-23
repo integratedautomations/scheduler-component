@@ -73,7 +73,8 @@ ATTR_TAGS = "tags"
 ATTR_SCHEDULES = "schedules"
 ATTR_START_DATE = "start_date"
 ATTR_END_DATE = "end_date"
-# the single skipped occurrence of a schedule: {"date": ..., "start": ...}
+# skipped occurrences of a schedule: [{"date": ..., "start": ...}], of which at
+# most one is still in the future; past ones keep a running timeslot skipped
 ATTR_SKIP = "skip"
 ATTR_SKIPPED_TRIGGER = "skipped_trigger"
 ATTR_TIMESLOT = "timeslot"

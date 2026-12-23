@@ -721,7 +721,7 @@ class ScheduleEntity(ToggleEntity):
             )
 
     async def _async_set_skip(self, skip):
-        """store the skipped occurrence and recalculate the timer.
+        """store the skipped occurrences and recalculate the timer.
 
         Deliberately not an edit of the schedule: that would run the actions of
         the active timeslot again."""
@@ -744,9 +744,18 @@ class ScheduleEntity(ToggleEntity):
                 "{} has no upcoming run to skip".format(self.entity_id)
             )
         (start, timestamp) = upcoming
-        await self._async_set_skip(
-            {"date": timestamp.date().isoformat(), "start": start}
-        )
+        # keep recent ones: a skipped timeslot may still be running (also one
+        # which started yesterday) and must not become active again
+        yesterday = (
+            dt_util.as_local(dt_util.utcnow()).date() - datetime.timedelta(days=1)
+        ).isoformat()
+        skips = [
+            item
+            for item in self._timer_handler.skip or []
+            if item["date"] >= yesterday
+        ]
+        skips.append({"date": timestamp.date().isoformat(), "start": start})
+        await self._async_set_skip(skips)
 
     async def async_service_cancel_skip(self):
         """undo skip_next"""
@@ -755,7 +764,7 @@ class ScheduleEntity(ToggleEntity):
             raise ServiceValidationError(
                 "{} has no skipped run to restore".format(self.entity_id)
             )
-        await self._async_set_skip(None)
+        await self._async_set_skip(self._timer_handler.skip_without_pending())
 
     async def async_service_run_action(
         self, time=None, skip_conditions=False, timeslot=None

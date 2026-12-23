@@ -105,10 +105,9 @@ async def test_skip_single_time(hass, clock, scheduler, world, calls):
     await call(hass, "skip_next", entity_id=ENTITY)
     assert attr(hass, "skipped_trigger") == at(16).isoformat()
     assert attr(hass, "next_trigger") == at(16, day=11).isoformat()
-    assert scheduler.store.schedules[sid].skip == {
-        "date": "2026-06-10",
-        "start": "16:00:00",
-    }
+    assert scheduler.store.schedules[sid].skip == [
+        {"date": "2026-06-10", "start": "16:00:00"}
+    ]
 
     await travel(hass, clock, at(16, 0, 1))
     assert len(calls) == 0
@@ -273,7 +272,7 @@ async def test_skip_survives_restart(
 
     await scheduler.store.async_save()
     stored = hass_storage["scheduler.storage"]["data"]["schedules"][0]
-    assert stored["skip"] == {"date": "2026-06-10", "start": "16:00:00"}
+    assert stored["skip"] == [{"date": "2026-06-10", "start": "16:00:00"}]
 
     await travel(hass, clock, at(16, 30))
     # read the schedules from disk and start them as after a restart
@@ -284,6 +283,62 @@ async def test_skip_survives_restart(
     assert scheduler.store.schedules[sid].skip == stored["skip"]
     assert attr(hass, "current_slot") is None
     assert len(calls) == 0
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_skipped_timeslot_stays_skipped(
+    hass, clock, scheduler, world, calls, cancel
+):
+    """skipping the next run (and undoing that) while inside a skipped
+    timeslot must not bring the running one back to life"""
+    sid = await create(
+        hass,
+        scheduler,
+        [slot(world, "16:00:00", "17:00:00")],
+        repeat_type="single",
+    )
+    await call(hass, "skip_next", entity_id=ENTITY)
+    await travel(hass, clock, at(16, 30))
+
+    await call(hass, "skip_next", entity_id=ENTITY)
+    today = {"date": "2026-06-10", "start": "16:00:00"}
+    tomorrow = {"date": "2026-06-11", "start": "16:00:00"}
+    assert scheduler.store.schedules[sid].skip == [today, tomorrow]
+    assert attr(hass, "skipped_trigger") == at(16, day=11).isoformat()
+    if cancel:
+        await call(hass, "cancel_skip", entity_id=ENTITY)
+        assert scheduler.store.schedules[sid].skip == [today]
+        assert attr(hass, "skipped_trigger") is None
+    next_run = at(16, day=11 if cancel else 12).isoformat()
+
+    assert attr(hass, "current_slot") is None
+    assert attr(hass, "next_trigger") == next_run
+    assert len(calls) == 0
+
+    # read the schedules from disk and start them as after a restart
+    await scheduler.store.async_save()
+    await scheduler.store.async_load()
+    async_dispatcher_send(hass, const.EVENT_ITEM_UPDATED, sid)
+    await hass.async_block_till_done()
+    assert attr(hass, "current_slot") is None
+    assert attr(hass, "next_trigger") == next_run
+    assert len(calls) == 0
+
+    await travel(hass, clock, at(17, 0, 1))
+    assert sid in scheduler.store.schedules
+    assert len(calls) == 0
+
+
+async def test_old_skips_are_dropped(hass, clock, scheduler, world, calls):
+    sid = await create(hass, scheduler, [slot(world, "16:00:00")])
+    for day in [10, 11, 12]:
+        await travel(hass, clock, at(10, day=day))
+        await call(hass, "skip_next", entity_id=ENTITY)
+
+    assert [s["date"] for s in scheduler.store.schedules[sid].skip] == [
+        "2026-06-11",
+        "2026-06-12",
+    ]
 
 
 async def test_cancel_skip(hass, clock, scheduler, world, calls):
@@ -588,6 +643,9 @@ async def test_copy(hass, clock, scheduler, world, calls):
     result = await respond(hass, "copy", entity_id=ENTITY, name=None)
     assert scheduler.store.schedules[result["schedule_id"]].name is None
     assert hass.states.get(result["entity_id"]) is not None
+
+    with pytest.raises(ServiceValidationError):
+        await respond(hass, "copy", entity_id="switch.unknown")
 
 
 async def test_edit_service_keeps_and_clears_dates(

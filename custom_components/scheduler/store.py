@@ -136,7 +136,7 @@ class ScheduleEntry:
     repeat_type = attr.ib(type=str, default=None)
     name = attr.ib(type=str, default=None)
     enabled = attr.ib(type=bool, default=True)
-    skip = attr.ib(type=dict, default=None)
+    skip = attr.ib(type=list, default=None)
 
 
 @attr.s(slots=True, frozen=True)

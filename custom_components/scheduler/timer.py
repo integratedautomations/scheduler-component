@@ -93,7 +93,7 @@ class TimerHandler:
         self.slot_queue = []
         self.timestamps = []
         self.current_slot = None
-        # the skipped occurrence, {"date": ..., "start": ...}
+        # the skipped occurrences, [{"date": ..., "start": ...}] or None
         self.skip = None
         self._skip_timer = None
 
@@ -211,12 +211,11 @@ class TimerHandler:
             self._skip_timer = None
 
     def _is_skipped(self, time_str: str, ts: datetime.datetime) -> bool:
-        """check whether this occurrence of a start time is the skipped one"""
-        return bool(
-            self.skip
-            and ts is not None
-            and ts.date().isoformat() == self.skip["date"]
-            and time_key(time_str) == time_key(self.skip["start"])
+        """check whether this occurrence of a start time is a skipped one"""
+        return ts is not None and any(
+            ts.date().isoformat() == skip["date"]
+            and time_key(time_str) == time_key(skip["start"])
+            for skip in self.skip or []
         )
 
     def next_start(self, time_str: str, now: datetime.datetime = None):
@@ -256,6 +255,21 @@ class TimerHandler:
             if self._is_skipped(slot[const.ATTR_START], ts) and ts > now:
                 return ts
         return None
+
+    def skip_without_pending(self):
+        """the skipped occurrences except the one still in the future, or None"""
+        now = dt_util.as_local(dt_util.utcnow())
+        pending = []
+        for slot in self._timeslots:
+            ts = self.calculate_timestamp(slot[const.ATTR_START], now)
+            if ts is not None and ts > now:
+                pending.append((time_key(slot[const.ATTR_START]), ts.date().isoformat()))
+        kept = [
+            skip
+            for skip in self.skip or []
+            if (time_key(skip["start"]), skip["date"]) not in pending
+        ]
+        return kept or None
 
     async def async_stop_timer(self):
         """stop the timer"""

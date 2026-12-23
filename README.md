@@ -236,6 +236,11 @@ response_variable: created
 
 If `condition_type` is left out, it means `or`: one of the conditions is enough.
 
+#### scheduler.reload_storage
+
+Reload scheduler storage from disk to refresh data.
+
+
 ### Attributes
 Besides `weekdays`, `timeslots`, `actions`, `entities`, `targets`, `current_slot`, `next_slot`, `next_trigger` and `tags`, a scheduler entity has these attributes:
 
@@ -251,11 +256,6 @@ Besides `weekdays`, `timeslots`, `actions`, `entities`, `targets`, `current_slot
 Some tools shorten long attributes; use `scheduler.get` to be sure to get everything.
 
 The websocket commands `scheduler` and `scheduler/item` include `skipped_trigger` as well.
-
-#### scheduler.reload_storage
-
-Reload scheduler storage from disk to refresh data.
-
 
 ### Data format
 
