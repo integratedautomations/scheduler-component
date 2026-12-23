@@ -209,6 +209,7 @@ edit:
   description: |-
     Change a schedule. Only the fields given are changed; each given field replaces its old value,
     so timeslots must list every timeslot with all its actions and conditions (read them first with scheduler.get).
+    Timeslots returned by scheduler.get can be passed back as they are.
     Give start_date or end_date as null to clear it.
     Changing times, weekdays or dates cancels a pending skip.
     Example with conditions:

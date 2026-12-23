@@ -6,6 +6,7 @@ time zone of the test instance.
 from datetime import datetime
 
 import pytest
+import voluptuous as vol
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
@@ -685,3 +686,84 @@ async def test_card_edit_view_still_clears_dates(
     await hass.async_block_till_done()
     assert scheduler.store.schedules[sid].start_date is None
     assert scheduler.store.schedules[sid].end_date is None
+
+
+# data returned by the component can be sent back to it
+
+
+async def test_get_timeslots_can_be_sent_back(hass, clock, scheduler, world, calls):
+    sid = await create(
+        hass,
+        scheduler,
+        [
+            slot(world, "12:00:00", conditions=[condition("on")]),
+            slot(world, "16:00:00"),
+        ],
+    )
+    original = scheduler.store.async_get_schedule(sid)["timeslots"]
+    item = (await respond(hass, "get", entity_id=ENTITY))["schedules"][0]
+    timeslots = item["timeslots"]
+    assert timeslots[0]["stop"] is None
+    assert timeslots[0]["condition_type"] is None
+    assert timeslots[0]["conditions"][0]["attribute"] is None
+    assert timeslots[1]["conditions"] == []
+
+    await call(hass, "edit", entity_id=ENTITY, timeslots=timeslots)
+    assert scheduler.store.async_get_schedule(sid)["timeslots"] == original
+    # the input is left as it was
+    assert "conditions_met" in timeslots[0]
+
+    result = await respond(
+        hass, "add", name="Again", repeat_type="repeat", timeslots=timeslots
+    )
+    new = scheduler.store.async_get_schedule(result["schedule_id"])
+    assert new["timeslots"] == original
+
+
+async def test_card_views_accept_null_attribute(
+    clock, hass, hass_client, scheduler, world, calls
+):
+    timeslots = [
+        slot(world, "16:00:00", conditions=[{**condition("on"), "attribute": None}])
+    ]
+    client = await hass_client()
+
+    response = await client.post(
+        "/api/scheduler/add",
+        json={"name": "Test", "repeat_type": "repeat", "timeslots": timeslots},
+    )
+    assert response.status == 200
+    await hass.async_block_till_done()
+    (sid,) = scheduler.store.schedules
+    assert scheduler.store.schedules[sid].timeslots[0].conditions[0].value == "on"
+
+    timeslots[0]["conditions"][0]["value"] = "off"
+    response = await client.post(
+        "/api/scheduler/edit", json={"schedule_id": sid, "timeslots": timeslots}
+    )
+    assert response.status == 200
+    await hass.async_block_till_done()
+    stored = scheduler.store.schedules[sid].timeslots[0].conditions[0]
+    assert stored.value == "off"
+    assert stored.attribute is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"start": None},
+        {"actions": None},
+        {"actions": [{"service": None}]},
+        {"conditions": [{"entity_id": GUARD, "match_type": "is", "value": None}]},
+    ],
+)
+def test_required_values_cannot_be_null(changes):
+    timeslot = {
+        "start": "16:00:00",
+        "actions": [{"service": "light.turn_on"}],
+    }
+    const.TIMESLOT_SCHEMA(timeslot)
+    with pytest.raises(vol.Invalid):
+        const.TIMESLOT_SCHEMA({**timeslot, **changes})
+    with pytest.raises(vol.Invalid):
+        const.TIMESLOT_SCHEMA("16:00:00")

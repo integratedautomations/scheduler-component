@@ -197,7 +197,38 @@ ACTION_SCHEMA = vol.Schema(
     }
 )
 
-TIMESLOT_SCHEMA = vol.Schema(
+def drop_empty_timeslot_values(timeslot):
+    """allow a timeslot to be passed back the way it is returned.
+
+    Stored schedules (scheduler.get, the websocket commands) hold None for
+    what was left out, and [] for no conditions; drop those, as well as the
+    conditions_met which scheduler.get adds. A required value which is None
+    is thereby reported as missing. The input is not modified."""
+
+    def without_none(item):
+        if not isinstance(item, dict):
+            # left for the schema to reject
+            return item
+        return {key: value for (key, value) in item.items() if value is not None}
+
+    if not isinstance(timeslot, dict):
+        return timeslot
+    output = without_none(timeslot)
+    output.pop("conditions_met", None)
+    if output.get(CONF_CONDITIONS) == []:
+        del output[CONF_CONDITIONS]
+    for key in [CONF_CONDITIONS, ATTR_ACTIONS]:
+        if key in output:
+            items = output[key]
+            output[key] = (
+                [without_none(item) for item in items]
+                if isinstance(items, list)
+                else without_none(items)
+            )
+    return output
+
+
+TIMESLOT_FIELDS = vol.Schema(
     {
         vol.Required(ATTR_START): validate_time,
         vol.Optional(ATTR_STOP): validate_time,
@@ -216,6 +247,8 @@ TIMESLOT_SCHEMA = vol.Schema(
         ),
     }
 )
+
+TIMESLOT_SCHEMA = vol.All(drop_empty_timeslot_values, TIMESLOT_FIELDS)
 
 ADD_SCHEDULE_SCHEMA = vol.Schema(
     {
