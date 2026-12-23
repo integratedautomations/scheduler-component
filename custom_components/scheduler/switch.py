@@ -168,6 +168,8 @@ class ScheduleEntity(ToggleEntity):
         self._init = True
         self._tags = []
         self._timer_handler = None
+        # set when the run being queued used up a pending skip
+        self._skip_used = False
         # set once the entity is added, and so has its final entity_id
         self.added_event = asyncio.Event()
 
@@ -333,6 +335,8 @@ class ScheduleEntity(ToggleEntity):
 
         if self._init:
             # initial startpoint for timer calculated, fire actions if currently overlapping with timeslot
+            # (cleared first: queueing may use up a skip, which updates the timer)
+            self._init = False
             if self._current_slot is not None and self._state != STATE_OFF:
                 skip_initial_execution = False
                 if self.coordinator.state == const.STATE_INIT and self.coordinator.time_shutdown:
@@ -361,7 +365,6 @@ class ScheduleEntity(ToggleEntity):
                     self.schedule[const.ATTR_TIMESLOTS][self._current_slot],
                     skip_initial_execution
                 )
-            self._init = False
 
         if self.hass is None:
             return
@@ -375,6 +378,7 @@ class ScheduleEntity(ToggleEntity):
         if id != self.schedule_id:
             return
 
+        self._skip_used = False
         if self._state not in [STATE_OFF, const.STATE_COMPLETED]:
 
             self._current_slot = self._timer_handler.current_slot
@@ -397,7 +401,7 @@ class ScheduleEntity(ToggleEntity):
 
         # keep the entity in triggered state for 1 minute, then restart the timer
         self._timer = async_call_later(self.hass, 60, async_trigger_finished)
-        if self._state == STATE_ON:
+        if self._state == STATE_ON and not self._skip_used:
             self._state = AlarmControlPanelState.TRIGGERED
 
         self.async_write_ha_state()
@@ -547,6 +551,11 @@ class ScheduleEntity(ToggleEntity):
         return skipped.isoformat() if skipped else None
 
     @property
+    def skip_when_conditions_met(self) -> bool:
+        """whether the next run whose conditions are met will be skipped"""
+        return bool(self.schedule and self.schedule.get(const.ATTR_SKIP_WHEN_MET))
+
+    @property
     def state_attributes(self):
         """Return the data of the entity."""
         schedule = self.schedule or {}
@@ -565,6 +574,7 @@ class ScheduleEntity(ToggleEntity):
             const.ATTR_END_DATE: schedule.get(const.ATTR_END_DATE),
             const.ATTR_ENABLED: schedule.get(const.ATTR_ENABLED),
             const.ATTR_SKIPPED_TRIGGER: self.skipped_trigger,
+            const.ATTR_SKIP_WHEN_CONDITIONS_MET: self.skip_when_conditions_met,
             "schedule": [
                 format_timeslot(timeslot)
                 for timeslot in schedule.get(const.ATTR_TIMESLOTS, [])
@@ -596,6 +606,7 @@ class ScheduleEntity(ToggleEntity):
             data = {}
         # internal, the frontend gets skipped_trigger instead
         data.pop(const.ATTR_SKIP, None)
+        data.pop(const.ATTR_SKIP_WHEN_MET, None)
         data.update(
             {
                 "next_entries": self._next_entries,
@@ -604,6 +615,7 @@ class ScheduleEntity(ToggleEntity):
                 "entity_id": self.entity_id,
                 "tags": self.tags,
                 const.ATTR_SKIPPED_TRIGGER: self.skipped_trigger,
+                const.ATTR_SKIP_WHEN_CONDITIONS_MET: self.skip_when_conditions_met,
             }
         )
         return data
@@ -641,6 +653,7 @@ class ScheduleEntity(ToggleEntity):
             "next_slot": self.next_slot,
             "next_trigger": self.next_trigger,
             const.ATTR_SKIPPED_TRIGGER: self.skipped_trigger,
+            const.ATTR_SKIP_WHEN_CONDITIONS_MET: self.skip_when_conditions_met,
             const.ATTR_TIMESLOTS: [
                 {
                     **format_timeslot(timeslot, include_filter=True),
@@ -657,7 +670,12 @@ class ScheduleEntity(ToggleEntity):
         self._tags = self.coordinator.async_get_tags_for_schedule(self.schedule_id)
 
         self._timer_handler = TimerHandler(self.hass, self.schedule_id)
-        self._action_handler = ActionHandler(self.hass, self.schedule_id)
+        self._action_handler = ActionHandler(
+            self.hass,
+            self.schedule_id,
+            self.async_use_up_skip,
+            self.async_skip_used,
+        )
         _LOGGER.debug("added to hass")
         self.added_event.set()
 
@@ -733,19 +751,8 @@ class ScheduleEntity(ToggleEntity):
         self._timer_handler.skip = skip
         await self._timer_handler.async_start_timer()
 
-    async def async_service_skip_next(self):
-        """skip the next start of a timeslot"""
-        self._check_skippable()
-        if self._timer_handler.skipped_trigger() is not None:
-            # already skipping, don't skip a second one
-            return
-
-        upcoming = self._timer_handler.upcoming_start()
-        if upcoming is None:
-            raise ServiceValidationError(
-                "{} has no upcoming run to skip".format(self.entity_id)
-            )
-        (start, timestamp) = upcoming
+    def _skips_with(self, occurrence: dict) -> list:
+        """the skipped occurrences with one added"""
         # keep recent ones: a skipped timeslot may still be running (also one
         # which started yesterday) and must not become active again
         yesterday = (
@@ -756,12 +763,101 @@ class ScheduleEntity(ToggleEntity):
             for item in self._timer_handler.skip or []
             if item["date"] >= yesterday
         ]
-        skips.append({"date": timestamp.date().isoformat(), "start": start})
-        await self._async_set_skip(skips)
+        skips.append(occurrence)
+        return skips
+
+    @callback
+    def _async_set_skip_when_met(self, pending):
+        """store the pending skip, which doesn't affect the timers"""
+        store = self.coordinator.store
+        store.async_update_schedule(
+            self.schedule_id, {const.ATTR_SKIP_WHEN_MET: pending}
+        )
+        self.schedule = store.async_get_schedule(self.schedule_id)
+        self.async_write_ha_state()
+        self.hass.bus.async_fire(const.EVENT)
+
+    @callback
+    def async_use_up_skip(self, start: str) -> bool:
+        """a run of the timeslot starting at `start` is about to execute. If a
+        skip is pending, turn it into a skip of this run and return True."""
+        pending = self.schedule.get(const.ATTR_SKIP_WHEN_MET)
+        if not pending:
+            return False
+        occurrence = self._timer_handler.started_occurrence(start)
+        if occurrence is None:
+            return False
+        ran_before = pending.get(const.ATTR_SKIP_EXCEPT)
+        if ran_before and self._timer_handler.same_occurrence(occurrence, ran_before):
+            return False
+
+        _LOGGER.debug(
+            "Schedule {} skips the run of {}".format(self.schedule_id, start)
+        )
+        skips = self._skips_with(occurrence)
+        store = self.coordinator.store
+        store.async_update_schedule(
+            self.schedule_id,
+            {const.ATTR_SKIP: skips, const.ATTR_SKIP_WHEN_MET: None},
+        )
+        self.schedule = store.async_get_schedule(self.schedule_id)
+        self._timer_handler.skip = skips
+        # leave the timeslot here, so this isn't seen as the end of it, which
+        # could complete or delete the schedule
+        self._current_slot = None
+        self._skip_used = True
+        if self._state == AlarmControlPanelState.TRIGGERED:
+            self._state = STATE_ON
+        return True
+
+    async def async_skip_used(self):
+        """recalculate the timer after a pending skip was used up"""
+        await self._timer_handler.async_start_timer()
+
+    async def async_service_skip_next(self):
+        """skip the next run of a timeslot which would really happen"""
+        self._check_skippable()
+        if (
+            self.skip_when_conditions_met
+            or self._timer_handler.skipped_trigger() is not None
+        ):
+            # already skipping, don't skip a second one
+            return
+
+        timeslots = self.schedule[const.ATTR_TIMESLOTS]
+        active = None
+        if self._current_slot is not None:
+            slot = timeslots[self._current_slot]
+            if (
+                slot[CONF_CONDITIONS]
+                and slot[const.ATTR_TRACK_CONDITIONS]
+                and self._action_handler.is_waiting()
+            ):
+                # the active timeslot is still to run
+                self._async_set_skip_when_met({const.ATTR_SKIP_EXCEPT: None})
+                return
+            active = self._timer_handler.started_occurrence(slot[const.ATTR_START])
+
+        upcoming = self._timer_handler.upcoming_start()
+        if upcoming is None:
+            raise ServiceValidationError(
+                "{} has no upcoming run to skip".format(self.entity_id)
+            )
+        (index, start, timestamp) = upcoming
+        if timeslots[index][CONF_CONDITIONS]:
+            # it is unknown which run will be the next one to happen
+            self._async_set_skip_when_met({const.ATTR_SKIP_EXCEPT: active})
+            return
+        await self._async_set_skip(
+            self._skips_with({"date": timestamp.date().isoformat(), "start": start})
+        )
 
     async def async_service_cancel_skip(self):
         """undo skip_next"""
         self._check_skippable()
+        if self.skip_when_conditions_met:
+            self._async_set_skip_when_met(None)
+            return
         if self._timer_handler.skipped_trigger() is None:
             raise ServiceValidationError(
                 "{} has no skipped run to restore".format(self.entity_id)
@@ -811,5 +907,5 @@ class ScheduleEntity(ToggleEntity):
         )
 
         await self._action_handler.async_queue_actions(
-            schedule
+            schedule, manual=True
         )

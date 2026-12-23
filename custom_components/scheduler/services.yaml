@@ -43,7 +43,10 @@ run_action:
 skip_next:
   name: Skip next
   description: >-
-    Skip only the next start of a timeslot of a schedule, one time. The schedule
+    Skip only the next run of a timeslot of a schedule, one time. With
+    conditions, that is the next run whose conditions are met: for a schedule
+    which runs every day but only on Shabbos (condition), using this on Tuesday
+    skips the Shabbos run. The schedule
     stays on and continues with the run after that. Devices are left as they
     are. Calling it again while a run is already skipped does nothing. Undo with
     scheduler.cancel_skip.
@@ -61,7 +64,7 @@ skip_next:
 cancel_skip:
   name: Cancel skip
   description: >-
-    Undo scheduler.skip_next. Only possible before the skipped time has passed.
+    Undo scheduler.skip_next. Only possible before the skipped run has passed.
   fields:
     entity_id:
       name: Entity
@@ -79,7 +82,8 @@ get:
     Read everything about schedules (read-only, returns a response). For each
     schedule it returns schedule_id, entity_id, name, enabled, state, weekdays,
     start_date, end_date, repeat_type, tags, current_slot, next_slot,
-    next_trigger, skipped_trigger and timeslots. Each timeslot has start, stop,
+    next_trigger, skipped_trigger, skip_when_conditions_met (a skip is waiting
+    for the next run whose conditions are met) and timeslots. Each timeslot has start, stop,
     actions (service, service_data, target, target_filter), conditions,
     condition_type, track_conditions and conditions_met, which tells whether the
     conditions are met right now. Slot numbers start at 0.

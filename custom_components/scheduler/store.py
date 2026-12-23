@@ -137,6 +137,7 @@ class ScheduleEntry:
     name = attr.ib(type=str, default=None)
     enabled = attr.ib(type=bool, default=True)
     skip = attr.ib(type=list, default=None)
+    skip_when_met = attr.ib(type=dict, default=None)
 
 
 @attr.s(slots=True, frozen=True)
@@ -276,6 +277,7 @@ class ScheduleStorage:
                         name=entry[ATTR_NAME],
                         enabled=entry[const.ATTR_ENABLED],
                         skip=entry.get(const.ATTR_SKIP),
+                        skip_when_met=entry.get(const.ATTR_SKIP_WHEN_MET),
                     )
 
             if "tags" in data:
@@ -319,6 +321,7 @@ class ScheduleStorage:
                 ATTR_NAME: entry.name,
                 const.ATTR_ENABLED: entry.enabled,
                 const.ATTR_SKIP: entry.skip,
+                const.ATTR_SKIP_WHEN_MET: entry.skip_when_met,
             }
             for slot in entry.timeslots:
                 timeslot = {

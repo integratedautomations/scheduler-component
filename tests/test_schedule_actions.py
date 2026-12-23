@@ -635,11 +635,12 @@ async def test_copy(hass, clock, scheduler, world, calls):
     assert result["entity_id"] == "switch.schedule_other"
     new = scheduler.store.schedules[result["schedule_id"]]
     assert new.skip is None
+    assert new.skip_when_met is None
     assert new.timeslots[0].conditions[0].value == "on"
-    assert attr(hass, "skipped_trigger", result["entity_id"]) is None
+    assert attr(hass, "skip_when_conditions_met", result["entity_id"]) is False
     assert attr(hass, "next_trigger", result["entity_id"]) == at(16).isoformat()
     assert attr(hass, "tags", result["entity_id"]) == ["lights"]
-    assert scheduler.store.schedules[sid].skip is not None
+    assert scheduler.store.schedules[sid].skip_when_met is not None
 
     result = await respond(hass, "copy", entity_id=ENTITY, name=None)
     assert scheduler.store.schedules[result["schedule_id"]].name is None
@@ -767,3 +768,336 @@ def test_required_values_cannot_be_null(changes):
         const.TIMESLOT_SCHEMA({**timeslot, **changes})
     with pytest.raises(vol.Invalid):
         const.TIMESLOT_SCHEMA("16:00:00")
+
+
+# skip next of timeslots with conditions
+
+
+def pending(scheduler, sid):
+    return scheduler.store.schedules[sid].skip_when_met
+
+
+def guarded(world, start="16:00:00", stop=None, **extra):
+    extra.setdefault("conditions", [condition("on")])
+    return slot(world, start, stop, **extra)
+
+
+async def set_guard(hass, value):
+    hass.states.async_set(GUARD, value)
+    await hass.async_block_till_done()
+
+
+async def test_skip_waits_for_the_run_which_happens(
+    hass, clock, scheduler, world, calls
+):
+    sid = await create(hass, scheduler, [guarded(world)])
+    await call(hass, "skip_next", entity_id=ENTITY)
+    assert pending(scheduler, sid) == {"except": None}
+    assert scheduler.store.schedules[sid].skip is None
+    assert attr(hass, "skip_when_conditions_met") is True
+    assert attr(hass, "skipped_trigger") is None
+    assert attr(hass, "next_trigger") == at(16).isoformat()
+
+    for day in [10, 11]:
+        await travel(hass, clock, at(16, 0, 1, day=day))
+        await travel(hass, clock, at(16, 2, day=day))
+        assert len(calls) == 0
+        assert attr(hass, "skip_when_conditions_met") is True
+
+    await set_guard(hass, "on")
+    await travel(hass, clock, at(16, 0, 1, day=12))
+    assert len(calls) == 0
+    assert attr(hass, "skip_when_conditions_met") is False
+    assert attr(hass, "current_slot") is None
+    assert hass.states.get(ENTITY).state == "on"
+    assert scheduler.store.schedules[sid].skip == [
+        {"date": "2026-06-12", "start": "16:00:00"}
+    ]
+    await travel(hass, clock, at(16, 2, day=12))
+    assert len(calls) == 0
+
+    await travel(hass, clock, at(16, 0, 1, day=13))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("second", [0, 1])
+@pytest.mark.parametrize("repeat_type", ["single", "pause"])
+async def test_used_up_skip_does_not_complete_schedule(
+    hass, clock, scheduler, world, calls, repeat_type, second
+):
+    await set_guard(hass, "on")
+    sid = await create(
+        hass,
+        scheduler,
+        [guarded(world, "16:00:00", "17:00:00")],
+        repeat_type=repeat_type,
+    )
+    await call(hass, "skip_next", entity_id=ENTITY)
+    await travel(hass, clock, at(16, 0, second))
+    for when in [at(16, 2), at(17, 0, 1)]:
+        await travel(hass, clock, when)
+        assert sid in scheduler.store.schedules
+        assert scheduler.store.schedules[sid].enabled is True
+        assert hass.states.get(ENTITY).state == "on"
+    assert pending(scheduler, sid) is None
+    assert len(calls) == 0
+
+    await travel(hass, clock, at(16, 0, 1, day=11))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("track_conditions", [False, True])
+async def test_used_up_skip_stops_the_whole_timeslot(
+    hass, clock, scheduler, world, calls, track_conditions
+):
+    await set_guard(hass, "on")
+    data = guarded(
+        world, "16:00:00", "17:00:00", track_conditions=track_conditions
+    )
+    data["actions"][0]["target"] = {"entity_id": [world["lamp"], world["other"]]}
+    data["actions"].append(
+        {
+            **action({"entity_id": [world["solo"]]}),
+            "service_data": {"brightness": 5},
+        }
+    )
+    sid = await create(hass, scheduler, [data])
+    await call(hass, "skip_next", entity_id=ENTITY)
+
+    await travel(hass, clock, at(16, 0, 1))
+    assert len(calls) == 0
+    assert pending(scheduler, sid) is None
+    await travel(hass, clock, at(16, 2))
+    await set_guard(hass, "off")
+    await set_guard(hass, "on")
+    assert len(calls) == 0
+    assert attr(hass, "current_slot") is None
+
+
+async def test_skip_used_when_conditions_become_met_in_timeslot(
+    hass, clock, scheduler, world, calls
+):
+    sid = await create(
+        hass,
+        scheduler,
+        [guarded(world, "16:00:00", "17:00:00", track_conditions=True)],
+    )
+    await call(hass, "skip_next", entity_id=ENTITY)
+    await travel(hass, clock, at(16, 0, 1))
+    await travel(hass, clock, at(16, 2))
+    assert attr(hass, "current_slot") == 0
+    assert pending(scheduler, sid) is not None
+
+    await set_guard(hass, "on")
+    assert len(calls) == 0
+    assert pending(scheduler, sid) is None
+    assert attr(hass, "current_slot") is None
+    await set_guard(hass, "off")
+    await set_guard(hass, "on")
+    assert len(calls) == 0
+
+    await travel(hass, clock, at(16, 0, 1, day=11))
+    assert len(calls) == 1
+
+
+async def test_skip_while_timeslot_is_waiting(
+    hass, clock, scheduler, world, calls
+):
+    sid = await create(
+        hass,
+        scheduler,
+        [guarded(world, "09:00:00", "17:00:00", track_conditions=True)],
+    )
+    assert attr(hass, "current_slot") == 0
+    next_trigger = attr(hass, "next_trigger")
+
+    await call(hass, "skip_next", entity_id=ENTITY)
+    assert pending(scheduler, sid) == {"except": None}
+    assert attr(hass, "next_trigger") == next_trigger
+
+    await set_guard(hass, "on")
+    assert len(calls) == 0
+    assert pending(scheduler, sid) is None
+
+    await travel(hass, clock, at(9, 0, 1, day=11))
+    assert len(calls) == 1
+
+
+async def test_skip_after_timeslot_ran(hass, clock, scheduler, world, calls):
+    """an edit which runs the active timeslot again doesn't use up the skip"""
+    await set_guard(hass, "on")
+    sid = await create(
+        hass, scheduler, [guarded(world, "09:00:00", "17:00:00")]
+    )
+    assert len(calls) == 1
+
+    await call(hass, "skip_next", entity_id=ENTITY)
+    assert pending(scheduler, sid) == {
+        "except": {"date": "2026-06-10", "start": "09:00:00"}
+    }
+    assert len(calls) == 1
+
+    await call(
+        hass,
+        "edit",
+        entity_id=ENTITY,
+        timeslots=[guarded(world, "09:00:00", "17:00:00", brightness=50)],
+    )
+    assert [c.data["brightness"] for c in calls] == [100, 50]
+    assert pending(scheduler, sid) is not None
+
+    await travel(hass, clock, at(17, 0, 1))
+    await travel(hass, clock, at(9, 0, 1, day=11))
+    assert len(calls) == 2
+    assert pending(scheduler, sid) is None
+
+
+async def test_skip_takes_an_unconditional_timeslot(
+    hass, clock, scheduler, world, calls
+):
+    sid = await create(
+        hass,
+        scheduler,
+        [
+            guarded(world, "12:00:00", "13:00:00", brightness=10),
+            slot(world, "16:00:00", "17:00:00", brightness=20),
+        ],
+    )
+    await call(hass, "skip_next", entity_id=ENTITY)
+
+    await travel(hass, clock, at(12, 0, 1))
+    await travel(hass, clock, at(13, 0, 1))
+    assert pending(scheduler, sid) is not None
+    await travel(hass, clock, at(16, 0, 1))
+    assert len(calls) == 0
+    assert pending(scheduler, sid) is None
+    await travel(hass, clock, at(16, 2))
+    await travel(hass, clock, at(17, 0, 1))
+
+    await set_guard(hass, "on")
+    await travel(hass, clock, at(12, 0, 1, day=11))
+    assert [c.data["brightness"] for c in calls] == [10]
+
+
+async def test_unconditional_next_timeslot_has_dated_skip(
+    hass, clock, scheduler, world, calls
+):
+    sid = await create(
+        hass,
+        scheduler,
+        [
+            slot(world, "12:00:00", "13:00:00"),
+            guarded(world, "16:00:00", "17:00:00"),
+        ],
+    )
+    await call(hass, "skip_next", entity_id=ENTITY)
+    assert pending(scheduler, sid) is None
+    assert attr(hass, "skip_when_conditions_met") is False
+    assert attr(hass, "skipped_trigger") == at(12).isoformat()
+
+
+async def test_cancel_pending_skip(hass, clock, scheduler, world, calls):
+    await set_guard(hass, "on")
+    sid = await create(hass, scheduler, [guarded(world)])
+    await call(hass, "skip_next", entity_id=ENTITY)
+    await call(hass, "cancel_skip", entity_id=ENTITY)
+    assert pending(scheduler, sid) is None
+    assert attr(hass, "skip_when_conditions_met") is False
+    with pytest.raises(ServiceValidationError):
+        await call(hass, "cancel_skip", entity_id=ENTITY)
+
+    await travel(hass, clock, at(16, 0, 1))
+    assert len(calls) == 1
+
+
+async def test_pending_skip_is_used_once(hass, clock, scheduler, world, calls):
+    await set_guard(hass, "on")
+    await create(hass, scheduler, [guarded(world)])
+    await call(hass, "skip_next", entity_id=ENTITY)
+    await call(hass, "skip_next", entity_id=ENTITY)
+
+    await travel(hass, clock, at(16, 0, 1))
+    assert len(calls) == 0
+    await travel(hass, clock, at(16, 2))
+    await travel(hass, clock, at(16, 0, 1, day=11))
+    assert len(calls) == 1
+
+
+async def test_pending_skip_survives_restart(
+    hass, hass_storage, clock, scheduler, world, calls
+):
+    sid = await create(hass, scheduler, [guarded(world)])
+    await call(hass, "skip_next", entity_id=ENTITY)
+    for service in ["turn_off", "turn_on"]:
+        await hass.services.async_call(
+            "switch", service, {"entity_id": ENTITY}, blocking=True
+        )
+        await hass.async_block_till_done()
+
+    await scheduler.store.async_save()
+    stored = hass_storage["scheduler.storage"]["data"]["schedules"][0]
+    assert stored["skip_when_met"] == {"except": None}
+    await scheduler.store.async_load()
+    async_dispatcher_send(hass, const.EVENT_ITEM_UPDATED, sid)
+    await hass.async_block_till_done()
+    assert attr(hass, "skip_when_conditions_met") is True
+
+    await set_guard(hass, "on")
+    await travel(hass, clock, at(16, 0, 1))
+    assert len(calls) == 0
+    assert pending(scheduler, sid) is None
+
+
+async def test_run_action_keeps_pending_skip(
+    hass, clock, scheduler, world, calls
+):
+    await set_guard(hass, "on")
+    sid = await create(hass, scheduler, [guarded(world)])
+    await call(hass, "skip_next", entity_id=ENTITY)
+
+    await call(hass, "run_action", entity_id=ENTITY, timeslot=0)
+    assert len(calls) == 1
+    assert pending(scheduler, sid) is not None
+
+
+@pytest.mark.parametrize(
+    "change", ["times", "weekdays", "no_conditions"]
+)
+async def test_edit_clears_pending_skip(
+    hass, clock, scheduler, world, calls, change
+):
+    sid = await create(hass, scheduler, [guarded(world)])
+    await call(hass, "skip_next", entity_id=ENTITY)
+    changes = {
+        "times": {"timeslots": [guarded(world, "17:00:00")]},
+        "weekdays": {"weekdays": ["mon"]},
+        "no_conditions": {"timeslots": [slot(world, "16:00:00")]},
+    }[change]
+
+    await call(hass, "edit", entity_id=ENTITY, **changes)
+
+    assert pending(scheduler, sid) is None
+    assert scheduler.store.schedules[sid].skip is None
+    assert attr(hass, "skip_when_conditions_met") is False
+
+
+async def test_pending_skip_is_exposed(
+    clock, hass, hass_ws_client, scheduler, world, calls
+):
+    sid = await create(hass, scheduler, [guarded(world)])
+    client = await hass_ws_client(hass)
+
+    result = await respond(hass, "get", entity_id=ENTITY)
+    assert result["schedules"][0]["skip_when_conditions_met"] is False
+
+    await call(hass, "skip_next", entity_id=ENTITY)
+    result = await respond(hass, "get", entity_id=ENTITY)
+    assert result["schedules"][0]["skip_when_conditions_met"] is True
+    assert result["schedules"][0]["skipped_trigger"] is None
+    assert "skip_when_met" not in result["schedules"][0]
+
+    await client.send_json({"id": 1, "type": "scheduler/item", "schedule_id": sid})
+    result = (await client.receive_json())["result"]
+    assert result["skip_when_conditions_met"] is True
+    assert result["skipped_trigger"] is None
+    assert "skip_when_met" not in result

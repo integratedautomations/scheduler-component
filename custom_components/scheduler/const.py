@@ -77,6 +77,12 @@ ATTR_END_DATE = "end_date"
 # most one is still in the future; past ones keep a running timeslot skipped
 ATTR_SKIP = "skip"
 ATTR_SKIPPED_TRIGGER = "skipped_trigger"
+# pending skip of a schedule with conditions, used up by the first run whose
+# conditions are met: {"except": {"date": ..., "start": ...} or None}, where
+# "except" is a run which already happened and doesn't count
+ATTR_SKIP_WHEN_MET = "skip_when_met"
+ATTR_SKIP_EXCEPT = "except"
+ATTR_SKIP_WHEN_CONDITIONS_MET = "skip_when_conditions_met"
 ATTR_TIMESLOT = "timeslot"
 
 EVENT_TIMER_FINISHED = "scheduler_timer_finished"

@@ -144,7 +144,7 @@ Manually trigger a schedule.
 Running a schedule manually also works when it is switched off, and doesn't change when it runs next.
 
 #### scheduler.skip_next and scheduler.cancel_skip
-`scheduler.skip_next` skips the next start of a timeslot, one time only. `scheduler.cancel_skip` undoes that, as long as the skipped time hasn't passed yet. Both take just `entity_id`.
+`scheduler.skip_next` skips the next run of a timeslot, one time only. `scheduler.cancel_skip` undoes that, as long as the skipped run hasn't passed yet. Both take just `entity_id`.
 
 ```yaml
 action: scheduler.skip_next
@@ -152,11 +152,13 @@ data:
   entity_id: switch.schedule_porch_light
 ```
 
-- The schedule stays on. The skipped time is shown in the `skipped_trigger` attribute until it has passed.
+- The schedule stays on. For a timeslot without conditions, the skipped time is shown in the `skipped_trigger` attribute until it has passed.
+- With conditions, the next run which would really happen is skipped: starts whose conditions are not met don't count. Example: for a schedule which runs every day, but only on Shabbos (as a condition), `skip_next` on Tuesday skips the Shabbos run. Until then the `skip_when_conditions_met` attribute is `true` and `skipped_trigger` is `null`.
+- Running a timeslot with `scheduler.run_action` doesn't use up a skip.
 - Skipping leaves devices as they are; it doesn't turn anything off.
 - Calling `skip_next` while a run is already skipped does nothing.
 - A skipped run never deletes (`single`) or turns off (`pause`) the schedule by itself; the run moves to the next matching day. If the `end_date` leaves no later day, the run is simply left out.
-- A skip survives a restart. It is cancelled when the times, weekdays or dates of the schedule are changed, and is not copied by `scheduler.copy`.
+- A skip survives a restart. It is cancelled when the times, weekdays or dates of the schedule are changed (or all conditions are removed, for a skip which is waiting for them), and is not copied by `scheduler.copy`.
 - An error is returned if the schedule is switched off or completed, or has nothing to skip or undo.
 
 #### scheduler.get
@@ -185,6 +187,7 @@ schedules:
     next_slot: 0
     next_trigger: "2026-12-24T16:00:00+01:00"
     skipped_trigger: null
+    skip_when_conditions_met: false
     timeslots:
       - start: "sunset-00:30:00"
         stop: "23:00:00"
@@ -251,11 +254,12 @@ Besides `weekdays`, `timeslots`, `actions`, `entities`, `targets`, `current_slot
 | `start_date`      | First date of the schedule, or `null`.                                                       |
 | `end_date`        | Last date of the schedule, or `null`.                                                        |
 | `skipped_trigger` | Time of the skipped run while it is still in the future, otherwise `null`.                   |
+| `skip_when_conditions_met` | Whether the next run whose conditions are met will be skipped.                      |
 | `schedule`        | Every timeslot with all its actions and conditions. Not stored in the recorder database.     |
 
 Some tools shorten long attributes; use `scheduler.get` to be sure to get everything.
 
-The websocket commands `scheduler` and `scheduler/item` include `skipped_trigger` as well.
+The websocket commands `scheduler` and `scheduler/item` include `skipped_trigger` and `skip_when_conditions_met` as well.
 
 ### Data format
 

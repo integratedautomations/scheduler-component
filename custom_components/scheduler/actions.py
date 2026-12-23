@@ -511,10 +511,36 @@ def action_has_effect(action: dict, hass: HomeAssistant):
     return True
 
 
+class ActionRun:
+    """state shared by the queues which are created for one run of a timeslot"""
+
+    def __init__(self, start: str, manual: bool = False):
+        self.start = start
+        # started by the user, so a pending skip doesn't apply to it
+        self.manual = manual
+        # the conditions passed and the actions were executed
+        self.started = False
+        # used up a pending skip, nothing of it may be executed any more
+        self.cancelled = False
+
+
 class ActionHandler:
-    def __init__(self, hass: HomeAssistant, schedule_id: str):
-        """init"""
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        schedule_id: str,
+        use_up_skip=None,
+        async_skip_used=None,
+    ):
+        """init
+
+        use_up_skip(start) is called when a run of the timeslot starting at
+        `start` is about to execute, and returns True if that run has to be
+        skipped instead. async_skip_used() is awaited after that."""
         self.hass = hass
+        self._use_up_skip = use_up_skip
+        self._async_skip_used = async_skip_used
+        self._run = None
         self._queues = {}
         self._timer = None
         self.id = schedule_id
@@ -587,6 +613,12 @@ class ActionHandler:
             key: item.get(ATTR_ENTITY_ID) for (key, item) in expanded.items()
         }
 
+        if added and self._run.manual:
+            # entities joining the timeslot are not part of the manual run
+            started = self._run.started
+            self._run = ActionRun(data[const.ATTR_START])
+            self._run.started = started
+
         queues = []
         for (key, item) in added.items():
             _LOGGER.debug(
@@ -600,6 +632,8 @@ class ActionHandler:
                 data[CONF_CONDITIONS],
                 data[const.ATTR_CONDITION_TYPE],
                 data[const.ATTR_TRACK_CONDITIONS],
+                self._run,
+                self.async_start_run,
             )
             for action in parse_service_call(item):
                 queue.add_action(action)
@@ -611,9 +645,35 @@ class ActionHandler:
         for queue in queues:
             await queue.async_start(False)
 
-    async def async_queue_actions(self, data: ScheduleEntry, skip_initial_execution = False):
+    async def async_start_run(self, run: ActionRun) -> bool:
+        """called by a queue which is about to execute its actions for the
+        first time, returns False if it must not do that"""
+        if (
+            not run.manual
+            and self._use_up_skip is not None
+            # no await until the pending skip is cleared, so only one queue gets it
+            and self._use_up_skip(run.start)
+        ):
+            run.cancelled = True
+            await self.async_empty_queue()
+            await self._async_skip_used()
+            return False
+        run.started = True
+        return True
+
+    def is_waiting(self) -> bool:
+        """whether the scheduled actions are queued, but none were executed yet"""
+        return bool(
+            self._queues
+            and self._run
+            and not self._run.manual
+            and not self._run.started
+        )
+
+    async def async_queue_actions(self, data: ScheduleEntry, skip_initial_execution = False, manual = False):
         """add new actions to queue"""
         await self.async_empty_queue()
+        run = self._run = ActionRun(data[const.ATTR_START], manual)
 
         conditions = data[CONF_CONDITIONS]
         # targets are resolved at execution time
@@ -626,13 +686,26 @@ class ActionHandler:
         condition_type = data[const.ATTR_CONDITION_TYPE]
         track_conditions = data[const.ATTR_TRACK_CONDITIONS]
 
+        if skip_initial_execution:
+            # executed before the restart, unless the conditions are not met
+            try:
+                run.started = conditions_met(self.hass, conditions, condition_type)
+            except (ValueError, TypeError):
+                pass
+
         # create an ActionQueue object per targeted entity (such that the tasks are handled independently)
         for action in actions:
             entity = action[ATTR_ENTITY_ID] if ATTR_ENTITY_ID in action else "none"
 
             if entity not in self._queues:
                 self._queues[entity] = ActionQueue(
-                    self.hass, self.id, conditions, condition_type, track_conditions
+                    self.hass,
+                    self.id,
+                    conditions,
+                    condition_type,
+                    track_conditions,
+                    run,
+                    self.async_start_run,
                 )
 
             self._queues[entity].add_action(action)
@@ -698,9 +771,14 @@ class ActionQueue:
         conditions: list,
         condition_type: str,
         track_conditions: bool,
+        run: ActionRun,
+        async_start_run,
     ):
         """create a new action queue"""
         self.hass = hass
+        self._run = run
+        self._async_start_run = async_start_run
+        self._has_run = False
         self.id = id
         self._timer = None
         self._action_entities = []
@@ -739,6 +817,8 @@ class ActionQueue:
 
     async def async_start(self, skip_initial_execution):
         """start execution of the actions in the queue"""
+        if self._run.cancelled:
+            return
 
         @callback
         async def async_entity_changed(event):
@@ -793,7 +873,7 @@ class ActionQueue:
             await self.async_process_queue()
 
             # trigger the queue once when HA has restarted
-            if self.hass.state != CoreState.running:
+            if self.hass.state != CoreState.running and not self._run.cancelled:
                 self._listeners.append(
                     async_dispatcher_connect(
                         self.hass, const.EVENT_STARTED, self.async_process_queue
@@ -861,7 +941,7 @@ class ActionQueue:
 
     async def async_process_queue(self, task_idx=0):
         """walk through the list of tasks and execute the ones that are ready"""
-        if self.queue_busy or not self.is_available():
+        if self._run.cancelled or self.queue_busy or not self.is_available():
             return
 
         self.queue_busy = True
@@ -884,6 +964,11 @@ class ActionQueue:
                 # abort all items in queue
                 while len(self._queue):
                     self._queue.pop()
+
+        if task_idx == 0 and passed and len(self._queue) and not self._has_run:
+            if not await self._async_start_run(self._run):
+                return
+            self._has_run = True
 
         skip_task = False
 

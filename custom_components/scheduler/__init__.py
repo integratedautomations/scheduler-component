@@ -13,6 +13,7 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
     ATTR_ENTITY_ID,
     ATTR_NAME,
+    CONF_CONDITIONS,
 )
 from homeassistant.core import (
     HomeAssistant,
@@ -218,6 +219,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 data[const.ATTR_TAGS] = tags
             del data[const.ATTR_SCHEDULE_ID]
             del data[const.ATTR_SKIP]
+            del data[const.ATTR_SKIP_WHEN_MET]
             if ATTR_NAME in service.data:
                 name = service.data[ATTR_NAME]
                 data[ATTR_NAME] = name.strip() if name is not None else None
@@ -430,8 +432,19 @@ class SchedulerCoordinator(DataUpdateCoordinator):
             del data[const.ATTR_TAGS]
 
         old = self.store.schedules[schedule_id]
-        if old.skip and schedule_times_changed(old, data):
+        times_changed = schedule_times_changed(old, data)
+        if old.skip and times_changed:
             data[const.ATTR_SKIP] = None
+        if old.skip_when_met and (
+            times_changed
+            or (
+                const.ATTR_TIMESLOTS in data
+                and not any(
+                    slot.get(CONF_CONDITIONS) for slot in data[const.ATTR_TIMESLOTS]
+                )
+            )
+        ):
+            data[const.ATTR_SKIP_WHEN_MET] = None
 
         entry = self.store.async_update_schedule(schedule_id, data)
         if tags_updated:

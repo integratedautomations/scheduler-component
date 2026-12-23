@@ -232,18 +232,39 @@ class TimerHandler:
         return later if later is not None and later > ts else None
 
     def upcoming_start(self):
-        """(time string, timestamp) of the first timeslot start in the future,
-        disregarding any skip. None if there is none."""
+        """(slot number, time string, timestamp) of the first timeslot start in
+        the future, disregarding any skip. None if there is none."""
         now = dt_util.as_local(dt_util.utcnow())
         upcoming = []
-        for slot in self._timeslots:
+        for i, slot in enumerate(self._timeslots):
             ts = self.calculate_timestamp(slot[const.ATTR_START], now)
             if ts is not None and ts > now:
-                upcoming.append((ts, slot[const.ATTR_START]))
+                upcoming.append((ts, i, slot[const.ATTR_START]))
         if not upcoming:
             return None
-        (ts, time_str) = min(upcoming, key=lambda x: x[0])
-        return (time_str, ts)
+        (ts, i, time_str) = min(upcoming, key=lambda x: x[0])
+        return (i, time_str, ts)
+
+    def started_occurrence(self, time_str: str):
+        """{"date": ..., "start": ...} of the start of a timeslot which is active
+        now, None if it can't be calculated"""
+        now = dt_util.as_local(dt_util.utcnow())
+        ts = self.calculate_timestamp(time_str, now)
+        if ts is None:
+            return None
+        start = now.replace(
+            hour=ts.hour, minute=ts.minute, second=ts.second, microsecond=0
+        )
+        # sun times drift, so the start may seem to be slightly ahead of now
+        margin = datetime.timedelta(minutes=5 if has_sun(time_str) else 0)
+        if start > now + margin:
+            # started before midnight
+            start -= datetime.timedelta(days=1)
+        return {"date": start.date().isoformat(), "start": time_str}
+
+    def same_occurrence(self, a: dict, b: dict) -> bool:
+        """whether two {"date": ..., "start": ...} are the same run"""
+        return a["date"] == b["date"] and time_key(a["start"]) == time_key(b["start"])
 
     def skipped_trigger(self):
         """timestamp of the skipped start, while it is still in the future"""
