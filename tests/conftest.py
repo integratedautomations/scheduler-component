@@ -81,7 +81,7 @@ def world(hass):
     )
     lamp = entities.async_update_entity(lamp.entity_id, labels={ent_lbl.label_id})
     other = entities.async_get_or_create(
-        "light", "test", "other", device_id=other_dev.id, suggested_object_id="other",
+        "light", "test", "other", device_id=other_dev.id, suggested_object_id="other", original_name="Other light",
         config_entry=source,
     )
     fan = entities.async_get_or_create(
