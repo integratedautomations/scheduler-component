@@ -591,6 +591,24 @@ async def test_websocket_skipped_trigger(
     assert "skip" not in result
 
 
+async def test_websocket_is_told_about_a_pending_skip(
+    clock, hass, hass_ws_client, scheduler, world, calls
+):
+    """an open card fetches the schedule again after such an event"""
+    sid = await create(
+        hass, scheduler, [slot(world, "16:00:00", conditions=[condition("on")])]
+    )
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "scheduler_updated"})
+    assert (await client.receive_json())["success"]
+
+    for service in ("skip_next", "cancel_skip"):
+        await call(hass, service, entity_id=ENTITY)
+        event = (await client.receive_json())["event"]
+        assert event == {"event": const.EVENT_TIMER_UPDATED, "schedule_id": sid}
+        assert attr(hass, "skip_when_conditions_met") is (service == "skip_next")
+
+
 # add, edit, copy
 
 

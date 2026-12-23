@@ -31,6 +31,7 @@ from homeassistant.helpers.event import (
 from homeassistant.util import slugify
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
+    async_dispatcher_send,
 )
 from . import const
 from .store import ScheduleEntry, async_get_registry
@@ -774,8 +775,8 @@ class ScheduleEntity(ToggleEntity):
             self.schedule_id, {const.ATTR_SKIP_WHEN_MET: pending}
         )
         self.schedule = store.async_get_schedule(self.schedule_id)
-        self.async_write_ha_state()
-        self.hass.bus.async_fire(const.EVENT)
+        # updates the state, and tells the frontend to fetch the schedule again
+        async_dispatcher_send(self.hass, const.EVENT_TIMER_UPDATED, self.schedule_id)
 
     @callback
     def async_use_up_skip(self, start: str) -> bool:
