@@ -310,6 +310,8 @@ class ScheduleEntity(ToggleEntity):
                         )
                     )
                     self.coordinator.async_delete_schedule(self.schedule_id)
+                    # the entity and its timer are gone
+                    return
 
         self._current_slot = self._timer_handler.current_slot
 
