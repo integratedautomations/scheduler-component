@@ -180,16 +180,15 @@ def _expand_target(hass: HomeAssistant, target: dict, domain: str | None, target
         for area in area_reg.areas.values():
             if set(area.labels) & label_ids:
                 area_ids.add(area.id)
-        for device in device_reg.devices.values():
-            if set(device.labels) & label_ids:
+        for label_id in label_ids:
+            for device in dr.async_entries_for_label(device_reg, label_id):
                 device_ids.add(device.id)
 
     # areas -> devices located in those areas
     area_device_ids = set()
-    if area_ids:
-        for device in device_reg.devices.values():
-            if device.area_id and device.area_id in area_ids:
-                area_device_ids.add(device.id)
+    for area_id in area_ids:
+        for device in dr.async_entries_for_area(device_reg, area_id):
+            area_device_ids.add(device.id)
 
     resolved = set(explicit_entities)
 

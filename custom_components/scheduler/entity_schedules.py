@@ -89,6 +89,17 @@ def _entity_name(hass: HomeAssistant, entity_id: str) -> str:
 
 
 @callback
+def _device_area_id(device_reg: dr.DeviceRegistry, device) -> str | None:
+    """a device's area; a child device (HA 2026.10+) without an area of its
+    own is in its parent's area, as in dr.async_entries_for_area"""
+    if device.area_id:
+        return device.area_id
+    parent_id = getattr(device, "parent_device_id", None)
+    parent = device_reg.async_get(parent_id) if parent_id else None
+    return parent.area_id if parent else None
+
+
+@callback
 def _match_reason(hass: HomeAssistant, entity_id: str, target: dict) -> dict | None:
     """return the most specific way `target` references `entity_id`.
 
@@ -110,7 +121,7 @@ def _match_reason(hass: HomeAssistant, entity_id: str, target: dict) -> dict | N
     device_reg = dr.async_get(hass)
     area_reg = ar.async_get(hass)
     device = device_reg.async_get(entry.device_id) if entry.device_id else None
-    area_id = entry.area_id or (device.area_id if device else None)
+    area_id = entry.area_id or (_device_area_id(device_reg, device) if device else None)
     area = area_reg.async_get_area(area_id) if area_id else None
 
     device_ids = set(_as_list(target.get(const.ATTR_DEVICE_ID)))
