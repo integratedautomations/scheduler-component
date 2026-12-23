@@ -586,6 +586,9 @@ class ActionHandler:
             self._known_targets = {
                 key: item.get(ATTR_ENTITY_ID) for (key, item) in expanded.items()
             }
+            # nor is it known whether they were executed, so assume they were
+            self._run = ActionRun(data[const.ATTR_START])
+            self._run.started = True
             return
 
         # drop pending actions of entities that are no longer targeted. A

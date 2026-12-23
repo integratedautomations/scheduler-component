@@ -3,11 +3,12 @@
 All tests run with a frozen clock, at 10:00 on Wednesday 10 June 2026 in the
 time zone of the test instance.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 import voluptuous as vol
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
@@ -1101,3 +1102,221 @@ async def test_pending_skip_is_exposed(
     assert result["skip_when_conditions_met"] is True
     assert result["skipped_trigger"] is None
     assert "skip_when_met" not in result
+
+
+def kitchen(world, data):
+    data["actions"][0]["target"] = {"area_id": [world["kitchen"].id]}
+    return data
+
+
+async def settle(hass, clock):
+    """let the debounced registry listener run"""
+    await hass.async_block_till_done()
+    wait = timedelta(seconds=const.TARGET_REGISTRY_UPDATE_DEBOUNCE + 1)
+    await travel(hass, clock, dt_util.now() + wait)
+
+
+async def move_solo(hass, clock, area_id):
+    er.async_get(hass).async_update_entity("light.solo", area_id=area_id)
+    await settle(hass, clock)
+
+
+def targets(calls):
+    """entity IDs of the recorded service calls"""
+    output = []
+    for item in calls:
+        ids = item.data["entity_id"]
+        output.extend([ids] if isinstance(ids, str) else ids)
+    return sorted(output)
+
+
+@pytest.mark.parametrize("both", [True, False])
+async def test_pending_skip_with_unavailable_entity(
+    hass, clock, scheduler, world, calls, both
+):
+    await set_guard(hass, "on")
+    late = world["other"] if both else world["lamp"]
+    data = guarded(world, "16:00:00", "17:00:00")
+    if both:
+        data["actions"][0]["target"] = {"entity_id": [world["lamp"], late]}
+    sid = await create(hass, scheduler, [data])
+    await call(hass, "skip_next", entity_id=ENTITY)
+
+    hass.states.async_set(late, "unavailable")
+    await travel(hass, clock, at(16, 0, 1))
+    await travel(hass, clock, at(16, 2))
+    assert (pending(scheduler, sid) is None) is both
+
+    hass.states.async_set(late, "off")
+    await hass.async_block_till_done()
+    assert len(calls) == 0
+    assert pending(scheduler, sid) is None
+    assert scheduler.store.schedules[sid].skip == [
+        {"date": "2026-06-10", "start": "16:00:00"}
+    ]
+    assert attr(hass, "current_slot") is None
+
+
+async def test_no_run_for_joined_entity_after_used_up_skip(
+    hass, clock, scheduler, world, calls
+):
+    await set_guard(hass, "on")
+    await create(
+        hass, scheduler, [kitchen(world, guarded(world, "16:00:00", "17:00:00"))]
+    )
+    await settle(hass, clock)
+    await call(hass, "skip_next", entity_id=ENTITY)
+    await travel(hass, clock, at(16, 0, 1))
+    await travel(hass, clock, at(16, 2))
+
+    await move_solo(hass, clock, world["kitchen"].id)
+    assert len(calls) == 0
+
+
+async def test_joined_entity_runs_in_the_excepted_run(
+    hass, clock, scheduler, world, calls
+):
+    await set_guard(hass, "on")
+    sid = await create(
+        hass, scheduler, [kitchen(world, guarded(world, "09:00:00", "17:00:00"))]
+    )
+    await settle(hass, clock)
+    await call(hass, "skip_next", entity_id=ENTITY)
+    calls.clear()
+
+    await move_solo(hass, clock, world["kitchen"].id)
+    assert targets(calls) == [world["solo"]]
+    assert pending(scheduler, sid) is not None
+
+
+async def test_joined_entity_in_timeslot_which_was_never_queued(
+    hass, clock, scheduler, world, calls
+):
+    await create(
+        hass, scheduler, [kitchen(world, slot(world, "16:00:00", "17:00:00"))]
+    )
+    await settle(hass, clock)
+    # the timeslot becomes active without its timer having fired
+    clock.move_to(at(16, 30))
+    await call(hass, "skip_next", entity_id=ENTITY)
+    assert attr(hass, "current_slot") == 0
+
+    # the first update only records the targeted entities
+    await move_solo(hass, clock, world["kitchen"].id)
+    assert len(calls) == 0
+    await move_solo(hass, clock, None)
+    await move_solo(hass, clock, world["kitchen"].id)
+    assert targets(calls) == [world["solo"]]
+
+
+async def test_pending_skip_after_restart_in_timeslot(
+    hass, clock, scheduler, world, calls
+):
+    """the timeslot started while Home Assistant was down"""
+    await set_guard(hass, "on")
+    sid = await create(hass, scheduler, [guarded(world, "16:00:00", "17:00:00")])
+    await call(hass, "skip_next", entity_id=ENTITY)
+
+    clock.move_to(at(16, 30))
+    scheduler.state = const.STATE_INIT
+    scheduler.time_shutdown = at(15)
+    async_dispatcher_send(hass, const.EVENT_ITEM_UPDATED, sid)
+    await hass.async_block_till_done()
+    scheduler.state = const.STATE_READY
+
+    assert len(calls) == 0
+    assert pending(scheduler, sid) is None
+    assert scheduler.store.schedules[sid].skip == [
+        {"date": "2026-06-10", "start": "16:00:00"}
+    ]
+    assert attr(hass, "current_slot") is None
+
+    await travel(hass, clock, at(16, 0, 1, day=11))
+    assert len(calls) == 1
+
+
+async def test_pending_skip_used_up_after_midnight(
+    hass, clock, scheduler, world, calls
+):
+    sid = await create(
+        hass,
+        scheduler,
+        [guarded(world, "22:00:00", "06:00:00", track_conditions=True)],
+    )
+    await call(hass, "skip_next", entity_id=ENTITY)
+    await travel(hass, clock, at(22, 0, 1))
+    await travel(hass, clock, at(22, 2))
+    await travel(hass, clock, at(1, day=11))
+    assert pending(scheduler, sid) is not None
+
+    await set_guard(hass, "on")
+    assert pending(scheduler, sid) is None
+    assert scheduler.store.schedules[sid].skip == [
+        {"date": "2026-06-10", "start": "22:00:00"}
+    ]
+    assert attr(hass, "current_slot") is None
+    await set_guard(hass, "off")
+    await set_guard(hass, "on")
+    assert len(calls) == 0
+
+    await travel(hass, clock, at(22, 0, 1, day=11))
+    assert len(calls) == 1
+
+
+async def test_pending_skip_of_sunset_timeslot(
+    hass, clock, scheduler, world, calls
+):
+    def set_sun(day):
+        hass.states.async_set(
+            const.SUN_ENTITY,
+            "above_horizon",
+            {
+                "next_rising": at(5, 45, day=day + 1).isoformat(),
+                "next_setting": at(20, 30, day=day).isoformat(),
+            },
+        )
+
+    set_sun(10)
+    await set_guard(hass, "on")
+    sid = await create(hass, scheduler, [guarded(world, "sunset-00:30:00")])
+    await call(hass, "skip_next", entity_id=ENTITY)
+
+    await travel(hass, clock, at(20, 0, 1))
+    assert len(calls) == 0
+    assert scheduler.store.schedules[sid].skip == [
+        {"date": "2026-06-10", "start": "sunset-00:30:00"}
+    ]
+    await travel(hass, clock, at(20, 2))
+    set_sun(11)
+    await hass.async_block_till_done()
+
+    await travel(hass, clock, at(20, 0, 1, day=11))
+    assert len(calls) == 1
+
+
+async def test_skip_while_actions_are_waiting(
+    hass, clock, scheduler, world, calls
+):
+    """a climate action waits for the mode change before setting the
+    temperature, which counts as part of the run which already started"""
+    hass.states.async_set("climate.ac", "off", {"temperature": 18})
+    set_mode = async_mock_service(hass, "climate", "set_hvac_mode")
+    set_temperature = async_mock_service(hass, "climate", "set_temperature")
+    await set_guard(hass, "on")
+    data = guarded(world, "09:00:00", "17:00:00")
+    data["actions"] = [
+        {
+            **action({"entity_id": ["climate.ac"]}, "climate.set_temperature"),
+            "service_data": {"hvac_mode": "heat", "temperature": 22},
+        }
+    ]
+    sid = await create(hass, scheduler, [data])
+    assert (len(set_mode), len(set_temperature)) == (1, 0)
+
+    await call(hass, "skip_next", entity_id=ENTITY)
+    hass.states.async_set("climate.ac", "heat", {"temperature": 18})
+    await hass.async_block_till_done()
+    assert (len(set_mode), len(set_temperature)) == (1, 1)
+    assert pending(scheduler, sid) == {
+        "except": {"date": "2026-06-10", "start": "09:00:00"}
+    }
