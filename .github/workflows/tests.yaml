@@ -15,10 +15,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yaml
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install pytest-homeassistant-custom-component
-          pip list | grep -i -E "homeassistant|pytest"
+          pip install pytest-homeassistant-custom-component pytest-xdist
+          # the test fixtures patch habluetooth, which must be the version this
+          # Home Assistant release was built against rather than the latest
+          constraints=$(python -c "import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / 'package_constraints.txt')")
+          pip install -c "$constraints" habluetooth
+          pip list | grep -i -E "homeassistant|habluetooth|pytest"
       - name: Run tests
-        run: python -m pytest -v
+        run: python -m pytest -v -n auto
