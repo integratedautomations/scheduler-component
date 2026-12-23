@@ -109,7 +109,9 @@ Overwrites the old value.
 
 The service parameters are the same as for `scheduler.add`, except that the `entity_id` needs to be provided of the schedule which needs to be modified.
 
-Note that only the parameters that should be changed have to be provided, if a parameter is not provided, the previous value will be kept.
+Note that only the parameters that should be changed have to be provided, if a parameter is not provided, the previous value will be kept. This includes `start_date` and `end_date`; give them as `null` to clear them.
+
+Changing the start or stop times, weekdays or dates of a schedule cancels a pending [skip](#schedulerskip_next-and-schedulercancel_skip).
                                                                                                                                                  
 #### scheduler.remove
 Remove a scheduler entity.
@@ -137,6 +139,118 @@ Manually trigger a schedule.
 | `entity_id`       | string  | required          | Entity ID of the scheduler entity                                | e.g. `switch.schedule_123456`                                                                                                                                                                                                                                                                                               |
 | `time`            | string  | optional          | Time for which to trigger the schedule.                          | If a schedule only has a single timeslot, this timeslot will always be triggered.<br>For schedules with a multiple timeslots: <ul><li>If no time is provided: the schedule overlapping the current time (now) is triggered.</li><li>If time is provided: the schedule overlapping the provided time is triggered.</li></ul> |
 | `skip_conditions` | boolean | optional          | Whether the conditions of the schedule should be skipped or not. |                                                                                                                                                                                                                                                                                                                             |
+| `timeslot`        | number  | optional          | Timeslot to run, starting at 0.                                  | Takes priority over `time`. The numbering is that of `scheduler.get`.                                                                                                                                                                                                                                                       |
+
+Running a schedule manually also works when it is switched off, and doesn't change when it runs next.
+
+#### scheduler.skip_next and scheduler.cancel_skip
+`scheduler.skip_next` skips the next start of a timeslot, one time only. `scheduler.cancel_skip` undoes that, as long as the skipped time hasn't passed yet. Both take just `entity_id`.
+
+```yaml
+action: scheduler.skip_next
+data:
+  entity_id: switch.schedule_porch_light
+```
+
+- The schedule stays on. The skipped time is shown in the `skipped_trigger` attribute until it has passed.
+- Skipping leaves devices as they are; it doesn't turn anything off.
+- Calling `skip_next` while a run is already skipped does nothing.
+- A skipped run never deletes (`single`) or turns off (`pause`) the schedule by itself; the run moves to the next matching day. If the `end_date` leaves no later day, the run is simply left out.
+- A skip survives a restart. It is cancelled when the times, weekdays or dates of the schedule are changed, and is not copied by `scheduler.copy`.
+- An error is returned if the schedule is switched off or completed, or has nothing to skip or undo.
+
+#### scheduler.get
+Returns everything about schedules, as a response. Without `entity_id` all schedules are returned; it also accepts a list.
+
+```yaml
+action: scheduler.get
+data:
+  entity_id: switch.schedule_porch_light
+response_variable: result
+```
+
+```yaml
+schedules:
+  - schedule_id: a1b2c3
+    entity_id: switch.schedule_porch_light
+    name: Porch light
+    enabled: true
+    state: "on"
+    weekdays: [daily]
+    start_date: null
+    end_date: null
+    repeat_type: repeat
+    tags: []
+    current_slot: null
+    next_slot: 0
+    next_trigger: "2026-12-24T16:00:00+01:00"
+    skipped_trigger: null
+    timeslots:
+      - start: "sunset-00:30:00"
+        stop: "23:00:00"
+        actions:
+          - service: light.turn_on
+            service_data: { brightness: 200 }
+            target: { entity_id: [light.porch] }
+            target_filter: null
+        conditions:
+          - entity_id: binary_sensor.vacation
+            attribute: null
+            value: "off"
+            match_type: is
+        condition_type: and
+        track_conditions: false
+        conditions_met: true
+```
+
+`conditions_met` tells whether the conditions of the timeslot are met right now, evaluated the same way as when the schedule runs.
+
+#### Creating a schedule with conditions
+`scheduler.add` and `scheduler.copy` return the `schedule_id` and `entity_id` of the new schedule when a response is requested. This works from scripts and from AI assistants connected through MCP:
+
+```yaml
+action: scheduler.add
+data:
+  name: Porch light
+  weekdays: [mon, tue, wed, thu, fri]
+  repeat_type: repeat
+  timeslots:
+    - start: "sunset-00:30:00"
+      stop: "23:00:00"
+      conditions:
+        - entity_id: binary_sensor.vacation
+          match_type: is
+          value: "off"
+        - entity_id: sensor.outdoor_illuminance
+          match_type: below
+          value: 50
+      condition_type: and
+      actions:
+        - service: light.turn_on
+          target:
+            entity_id: [light.porch]
+          service_data:
+            brightness: 200
+response_variable: created
+```
+
+If `condition_type` is left out, it means `or`: one of the conditions is enough.
+
+### Attributes
+Besides `weekdays`, `timeslots`, `actions`, `entities`, `targets`, `current_slot`, `next_slot`, `next_trigger` and `tags`, a scheduler entity has these attributes:
+
+| Attribute         | Description                                                                                  |
+| ----------------- | -------------------------------------------------------------------------------------------- |
+| `enabled`         | Whether the schedule is switched on.                                                         |
+| `repeat_type`     | `repeat`, `single` or `pause`.                                                               |
+| `start_date`      | First date of the schedule, or `null`.                                                       |
+| `end_date`        | Last date of the schedule, or `null`.                                                        |
+| `skipped_trigger` | Time of the skipped run while it is still in the future, otherwise `null`.                   |
+| `schedule`        | Every timeslot with all its actions and conditions. Not stored in the recorder database.     |
+
+Some tools shorten long attributes; use `scheduler.get` to be sure to get everything.
+
+The websocket commands `scheduler` and `scheduler/item` include `skipped_trigger` as well.
 
 #### scheduler.reload_storage
 

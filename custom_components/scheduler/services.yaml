@@ -1,6 +1,10 @@
 run_action:
   name: Run Action
-  description: Execute the action of a schedule, optionally at a given time.
+  description: >-
+    Run the actions of a schedule now. Works for schedules that are switched off
+    too, and does not change when the schedule runs next. Without timeslot or
+    time, the timeslot that is active now is run, or the only one if the
+    schedule has a single timeslot; otherwise nothing happens.
   fields:
     entity_id:
       name: Entity
@@ -24,6 +28,72 @@ run_action:
       required: false
       selector:
         boolean:
+    timeslot:
+      name: Timeslot
+      description: >-
+        Number of the timeslot to run, starting at 0, in the order returned by
+        scheduler.get. Takes priority over time.
+      example: 0
+      required: false
+      selector:
+        number:
+          min: 0
+          mode: box
+
+skip_next:
+  name: Skip next
+  description: >-
+    Skip only the next start of a timeslot of a schedule, one time. The schedule
+    stays on and continues with the run after that. Devices are left as they
+    are. Calling it again while a run is already skipped does nothing. Undo with
+    scheduler.cancel_skip.
+  fields:
+    entity_id:
+      name: Entity
+      description: Identifier of the scheduler entity.
+      example: "switch.schedule_abcdef"
+      required: true
+      selector:
+        entity:
+          integration: scheduler
+          domain: switch
+
+cancel_skip:
+  name: Cancel skip
+  description: >-
+    Undo scheduler.skip_next. Only possible before the skipped time has passed.
+  fields:
+    entity_id:
+      name: Entity
+      description: Identifier of the scheduler entity.
+      example: "switch.schedule_abcdef"
+      required: true
+      selector:
+        entity:
+          integration: scheduler
+          domain: switch
+
+get:
+  name: Get schedules
+  description: >-
+    Read everything about schedules (read-only, returns a response). For each
+    schedule it returns schedule_id, entity_id, name, enabled, state, weekdays,
+    start_date, end_date, repeat_type, tags, current_slot, next_slot,
+    next_trigger, skipped_trigger and timeslots. Each timeslot has start, stop,
+    actions (service, service_data, target, target_filter), conditions,
+    condition_type, track_conditions and conditions_met, which tells whether the
+    conditions are met right now. Slot numbers start at 0.
+  fields:
+    entity_id:
+      name: Entity
+      description: One or more scheduler entities. Leave out to get all schedules.
+      example: "switch.schedule_abcdef"
+      required: false
+      selector:
+        entity:
+          multiple: true
+          integration: scheduler
+          domain: switch
 
 remove:
   name: Remove
@@ -41,39 +111,76 @@ remove:
 
 add:
   name: Add
-  description: Create a new schedule entity
+  description: |-
+    Create a new schedule. Returns schedule_id and entity_id when a response is requested.
+    Example with conditions:
+      name: Porch light
+      weekdays: [mon, tue, wed, thu, fri]
+      repeat_type: repeat
+      timeslots:
+        - start: "sunset-00:30:00"
+          stop: "23:00:00"
+          conditions:
+            - entity_id: binary_sensor.vacation
+              match_type: is
+              value: "off"
+            - entity_id: sensor.outdoor_illuminance
+              match_type: below
+              value: 50
+          condition_type: and
+          track_conditions: false
+          actions:
+            - service: light.turn_on
+              target:
+                entity_id: [light.porch]
+                area_id: [hallway]
+              service_data:
+                brightness: 200
+    start and stop are "HH:MM:SS", or relative to the sun as "sunrise+01:00:00" or "sunset-00:30:00".
+    stop is optional. match_type is one of is, not, below, above (below and above compare numbers).
+    condition_type "and" needs all conditions, "or" needs any of them. If condition_type is left out it means "or".
+    With track_conditions true, the actions run later once the conditions become met.
+    target takes entity_id, device_id, area_id, floor_id, label_id and an exclude block with the same keys.
   fields:
     weekdays:
       name: Weekdays
-      description: Days of the week for which the schedule should be repeated
-      example: '["daily"]'
+      description: >-
+        Days on which the schedule runs: mon, tue, wed, thu, fri, sat, sun,
+        daily, workday, weekend. Defaults to daily.
+      example: '["mon", "fri"]'
       required: false
       selector:
         object:
     start_date:
       name: Start date
-      description: Date from which schedule should be executed
-      example: '["2021-01-01"]'
+      description: First date (yyyy-mm-dd) on which the schedule runs.
+      example: '"2021-01-01"'
       required: false
       selector:
         object:
     end_date:
       name: End date
-      description: Date until which schedule should be executed
-      example: '["2021-12-31"]'
+      description: Last date (yyyy-mm-dd) on which the schedule runs.
+      example: '"2021-12-31"'
       required: false
       selector:
         object:
     timeslots:
       name: Timeslots
-      description: list of timeslots with their actions and optionally conditions (should be kept the same for all timeslots)
-      example: '[{start: "12:00", stop: "13:00", actions: [{service: "light.turn_on", entity_id: "light.my_lamp", service_data: {brightness: 200}}]}]'
+      description: >-
+        List of timeslots. Each has start, optional stop, a list of actions
+        (service, target, service_data), and optionally conditions (entity_id,
+        match_type, value), condition_type (and/or, "or" if left out) and
+        track_conditions. Keep the conditions the same for all timeslots.
+      example: '[{start: "sunset-00:30:00", stop: "23:00:00", conditions: [{entity_id: "binary_sensor.vacation", match_type: "is", value: "off"}], condition_type: "and", actions: [{service: "light.turn_on", target: {entity_id: ["light.my_lamp"]}, service_data: {brightness: 200}}]}]'
       required: true
       selector:
         object:
     repeat_type:
       name: Repeat Type
-      description: Control what happens after the schedule is triggered
+      description: >-
+        What happens after the last timeslot: repeat (run again), single (delete
+        the schedule) or pause (turn the schedule off).
       example: '"repeat"'
       required: true
       selector:
@@ -89,10 +196,39 @@ add:
       example: "My schedule"
       selector:
         text:
+    tags:
+      name: Tags
+      description: List of tags to group schedules.
+      required: false
+      example: '["lights"]'
+      selector:
+        object:
 
 edit:
   name: Edit
-  description: Edit a schedule entity
+  description: |-
+    Change a schedule. Only the fields given are changed; each given field replaces its old value,
+    so timeslots must list every timeslot with all its actions and conditions (read them first with scheduler.get).
+    Give start_date or end_date as null to clear it.
+    Changing times, weekdays or dates cancels a pending skip.
+    Example with conditions:
+      entity_id: switch.schedule_porch_light
+      timeslots:
+        - start: "sunrise+00:15:00"
+          conditions:
+            - entity_id: binary_sensor.vacation
+              match_type: not
+              value: "on"
+            - entity_id: sensor.outdoor_temperature
+              match_type: above
+              value: 5
+          condition_type: and
+          actions:
+            - service: light.turn_off
+              target:
+                entity_id: [light.porch]
+    start and stop are "HH:MM:SS", or relative to the sun as "sunrise+01:00:00" or "sunset-00:30:00".
+    match_type is one of is, not, below, above. If condition_type is left out it means "or".
   fields:
     entity_id:
       name: Entity
@@ -105,35 +241,43 @@ edit:
           domain: switch
     weekdays:
       name: Weekdays
-      description: Days of the week for which the schedule should be repeated
-      example: '["daily"]'
+      description: >-
+        Days on which the schedule runs: mon, tue, wed, thu, fri, sat, sun,
+        daily, workday, weekend.
+      example: '["mon", "fri"]'
       required: false
       selector:
         object:
     start_date:
       name: Start date
-      description: Date from which schedule should be executed
-      example: '["2021-01-01"]'
+      description: First date (yyyy-mm-dd) on which the schedule runs. null clears it.
+      example: '"2021-01-01"'
       required: false
       selector:
         object:
     end_date:
       name: End date
-      description: Date until which schedule should be executed
-      example: '["2021-12-31"]'
+      description: Last date (yyyy-mm-dd) on which the schedule runs. null clears it.
+      example: '"2021-12-31"'
       required: false
       selector:
         object:
     timeslots:
       name: Timeslots
-      description: list of timeslots with their actions and optionally conditions (should be kept the same for all timeslots)
-      example: '[{start: "12:00", stop: "13:00", actions: [{service: "light.turn_on", entity_id: "light.my_lamp", service_data: {brightness: 200}}]}]'
+      description: >-
+        List of all timeslots, replacing the old ones. Each has start, optional
+        stop, a list of actions (service, target, service_data), and optionally
+        conditions (entity_id, match_type, value), condition_type (and/or, "or"
+        if left out) and track_conditions.
+      example: '[{start: "12:00:00", stop: "13:00:00", actions: [{service: "light.turn_on", target: {entity_id: ["light.my_lamp"]}, service_data: {brightness: 200}}]}]'
       required: false
       selector:
         object:
     repeat_type:
       name: Repeat Type
-      description: Control what happens after the schedule is triggered
+      description: >-
+        What happens after the last timeslot: repeat (run again), single (delete
+        the schedule) or pause (turn the schedule off).
       example: '"repeat"'
       required: false
       selector:
@@ -149,10 +293,20 @@ edit:
       example: "My schedule"
       selector:
         text:
+    tags:
+      name: Tags
+      description: List of tags, replacing the old ones.
+      required: false
+      example: '["lights"]'
+      selector:
+        object:
 
 copy:
   name: Copy
-  description: Duplicate a schedule entity
+  description: >-
+    Duplicate a schedule, including its conditions and tags. A skipped run is
+    not copied. Returns schedule_id and entity_id of the copy when a response is
+    requested.
   fields:
     entity_id:
       name: Entity

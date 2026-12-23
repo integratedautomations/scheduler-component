@@ -1,4 +1,5 @@
 """Initialization of Scheduler switch platform."""
+import asyncio
 import copy
 import datetime
 import logging
@@ -22,6 +23,7 @@ from homeassistant.const import (
 )
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
 from homeassistant.core import callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity import ToggleEntity, EntityCategory
 from homeassistant.helpers.event import (
     async_call_later,
@@ -33,14 +35,19 @@ from homeassistant.helpers.dispatcher import (
 from . import const
 from .store import ScheduleEntry, async_get_registry
 from .timer import TimerHandler
-from .actions import ActionHandler, resolve_target, target_is_dynamic
+from .actions import ActionHandler, conditions_met, resolve_target, target_is_dynamic
 
 _LOGGER = logging.getLogger(__name__)
 
 
 SERVICE_RUN_ACTION = "run_action"
 RUN_ACTION_SCHEMA = cv.make_entity_service_schema(
-    {vol.Required(ATTR_ENTITY_ID): cv.entity_ids, vol.Optional(ATTR_TIME): cv.time, vol.Optional(const.ATTR_SKIP_CONDITIONS): cv.boolean}
+    {
+        vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
+        vol.Optional(ATTR_TIME): cv.time,
+        vol.Optional(const.ATTR_SKIP_CONDITIONS): cv.boolean,
+        vol.Optional(const.ATTR_TIMESLOT): cv.positive_int,
+    }
 )
 
 
@@ -54,6 +61,35 @@ def date_in_future(date_string: str):
     date = dt_util.parse_date(date_string)
     diff = date - now.date()
     return diff.days > 0
+
+
+def format_action(action: dict, include_filter: bool) -> dict:
+    """a stored action as exposed to users"""
+    output = {
+        CONF_SERVICE: action.get(CONF_SERVICE),
+        ATTR_SERVICE_DATA: action.get(ATTR_SERVICE_DATA),
+        const.ATTR_TARGET: action.get(const.ATTR_TARGET),
+    }
+    if action.get(ATTR_ENTITY_ID):
+        output[ATTR_ENTITY_ID] = action[ATTR_ENTITY_ID]
+    if include_filter:
+        output[const.ATTR_TARGET_FILTER] = action.get(const.ATTR_TARGET_FILTER)
+    return output
+
+
+def format_timeslot(timeslot: dict, include_filter: bool = False) -> dict:
+    """a stored timeslot as exposed to users"""
+    return {
+        const.ATTR_START: timeslot[const.ATTR_START],
+        const.ATTR_STOP: timeslot[const.ATTR_STOP],
+        const.ATTR_ACTIONS: [
+            format_action(action, include_filter)
+            for action in timeslot[const.ATTR_ACTIONS]
+        ],
+        CONF_CONDITIONS: timeslot[CONF_CONDITIONS],
+        const.ATTR_CONDITION_TYPE: timeslot[const.ATTR_CONDITION_TYPE],
+        const.ATTR_TRACK_CONDITIONS: timeslot[const.ATTR_TRACK_CONDITIONS],
+    }
 
 
 async def async_setup(hass, config):
@@ -102,10 +138,19 @@ async def async_setup_entry(hass, _config_entry, async_add_entities):
     platform.async_register_entity_service(
         SERVICE_RUN_ACTION, RUN_ACTION_SCHEMA, "async_service_run_action"
     )
+    platform.async_register_entity_service(
+        const.SERVICE_SKIP_NEXT, {}, "async_service_skip_next"
+    )
+    platform.async_register_entity_service(
+        const.SERVICE_CANCEL_SKIP, {}, "async_service_cancel_skip"
+    )
 
 
 class ScheduleEntity(ToggleEntity):
     """Defines a base schedule entity."""
+
+    # every timeslot with all its actions, too large for the database
+    _unrecorded_attributes = frozenset({"schedule"})
 
     def __init__(self, coordinator, hass, schedule_id: str, entity_id: str) -> None:
         """Initialize the schedule entity."""
@@ -122,6 +167,9 @@ class ScheduleEntity(ToggleEntity):
         self._current_slot = None
         self._init = True
         self._tags = []
+        self._timer_handler = None
+        # set once the entity is added, and so has its final entity_id
+        self.added_event = asyncio.Event()
 
         self._listeners = [
             async_dispatcher_connect(
@@ -215,11 +263,10 @@ class ScheduleEntity(ToggleEntity):
             return
 
         self._next_entries = self._timer_handler.slot_queue
-        self._timestamps = list(
-            map(
-                lambda x: datetime.datetime.isoformat(x), self._timer_handler.timestamps
-            )
-        )
+        self._timestamps = [
+            x.isoformat() if x is not None else None
+            for x in self._timer_handler.timestamps
+        ]
         if self._current_slot is not None and self._timer_handler.current_slot is None:
             # we are leaving a timeslot, stop execution of actions
             if (
@@ -231,11 +278,18 @@ class ScheduleEntity(ToggleEntity):
             else:
                 await self._action_handler.async_empty_queue()
 
-            if self._current_slot == (
-                len(self.schedule[const.ATTR_TIMESLOTS]) - 1
-            ) and (
-                not self.schedule[const.ATTR_END_DATE]
-                or not date_in_future(self.schedule[const.ATTR_END_DATE])
+            if (
+                self._current_slot == (len(self.schedule[const.ATTR_TIMESLOTS]) - 1)
+                and (
+                    not self.schedule[const.ATTR_END_DATE]
+                    or not date_in_future(self.schedule[const.ATTR_END_DATE])
+                )
+                # not when this is only because the following timeslot is
+                # skipped: that must not complete or delete the schedule
+                and (
+                    not self._timer_handler.skip
+                    or self._timer_handler.current_timeslot(apply_skip=False)[0] is None
+                )
             ):
                 # last timeslot has ended
                 # in case period is assigned, the end date must have been reached as well
@@ -260,7 +314,11 @@ class ScheduleEntity(ToggleEntity):
         self._current_slot = self._timer_handler.current_slot
 
         if self._state not in [STATE_OFF, AlarmControlPanelState.TRIGGERED]:
-            if len(self._next_entries) < 1:
+            if self._timer_handler.skipped_trigger() is not None:
+                # even without a later occurrence, the schedule is not finished
+                # before the skipped time has passed
+                self._state = STATE_ON if self.schedule[const.ATTR_ENABLED] else STATE_OFF
+            elif len(self._next_entries) < 1:
                 self._state = STATE_UNAVAILABLE
             else:
                 now = dt_util.as_local(dt_util.utcnow())
@@ -467,8 +525,29 @@ class ScheduleEntity(ToggleEntity):
         return self._tags
 
     @property
+    def next_slot(self):
+        return self._next_entries[0] if len(self._next_entries) else None
+
+    @property
+    def next_trigger(self):
+        return (
+            self._timestamps[self._next_entries[0]]
+            if len(self._next_entries)
+            else None
+        )
+
+    @property
+    def skipped_trigger(self):
+        """timestamp of the skipped start, while it is still in the future"""
+        if not self._timer_handler:
+            return None
+        skipped = self._timer_handler.skipped_trigger()
+        return skipped.isoformat() if skipped else None
+
+    @property
     def state_attributes(self):
         """Return the data of the entity."""
+        schedule = self.schedule or {}
         output = {
             "weekdays": self.weekdays,
             "timeslots": self.timeslots,
@@ -476,11 +555,18 @@ class ScheduleEntity(ToggleEntity):
             "targets": self.targets,
             "actions": self.actions,
             "current_slot": self._current_slot,
-            "next_slot": self._next_entries[0] if len(self._next_entries) else None,
-            "next_trigger": self._timestamps[self._next_entries[0]]
-            if len(self._next_entries)
-            else None,
+            "next_slot": self.next_slot,
+            "next_trigger": self.next_trigger,
             "tags": self.tags,
+            const.ATTR_REPEAT_TYPE: schedule.get(const.ATTR_REPEAT_TYPE),
+            const.ATTR_START_DATE: schedule.get(const.ATTR_START_DATE),
+            const.ATTR_END_DATE: schedule.get(const.ATTR_END_DATE),
+            const.ATTR_ENABLED: schedule.get(const.ATTR_ENABLED),
+            const.ATTR_SKIPPED_TRIGGER: self.skipped_trigger,
+            "schedule": [
+                format_timeslot(timeslot)
+                for timeslot in schedule.get(const.ATTR_TIMESLOTS, [])
+            ],
         }
 
         return output
@@ -506,6 +592,8 @@ class ScheduleEntity(ToggleEntity):
         data = copy.copy(self.schedule)
         if not data:
             data = {}
+        # internal, the frontend gets skipped_trigger instead
+        data.pop(const.ATTR_SKIP, None)
         data.update(
             {
                 "next_entries": self._next_entries,
@@ -513,9 +601,52 @@ class ScheduleEntity(ToggleEntity):
                 "name": self.schedule[ATTR_NAME] if self.schedule else "",
                 "entity_id": self.entity_id,
                 "tags": self.tags,
+                const.ATTR_SKIPPED_TRIGGER: self.skipped_trigger,
             }
         )
         return data
+
+    @callback
+    def async_get_details(self) -> dict:
+        """everything about this schedule, for the scheduler.get service"""
+        schedule = self.coordinator.store.async_get_schedule(self.schedule_id)
+
+        def met(timeslot):
+            try:
+                return conditions_met(
+                    self.hass,
+                    timeslot[CONF_CONDITIONS],
+                    timeslot[const.ATTR_CONDITION_TYPE],
+                )
+            except (ValueError, TypeError):
+                # e.g. "below" with a value which is not a number
+                return False
+
+        return {
+            const.ATTR_SCHEDULE_ID: self.schedule_id,
+            ATTR_ENTITY_ID: self.entity_id,
+            ATTR_NAME: schedule[ATTR_NAME],
+            const.ATTR_ENABLED: schedule[const.ATTR_ENABLED],
+            "state": self._state,
+            const.ATTR_WEEKDAYS: schedule[const.ATTR_WEEKDAYS],
+            const.ATTR_START_DATE: schedule[const.ATTR_START_DATE],
+            const.ATTR_END_DATE: schedule[const.ATTR_END_DATE],
+            const.ATTR_REPEAT_TYPE: schedule[const.ATTR_REPEAT_TYPE],
+            const.ATTR_TAGS: self.coordinator.async_get_tags_for_schedule(
+                self.schedule_id
+            ),
+            "current_slot": self._current_slot,
+            "next_slot": self.next_slot,
+            "next_trigger": self.next_trigger,
+            const.ATTR_SKIPPED_TRIGGER: self.skipped_trigger,
+            const.ATTR_TIMESLOTS: [
+                {
+                    **format_timeslot(timeslot, include_filter=True),
+                    "conditions_met": met(timeslot),
+                }
+                for timeslot in schedule[const.ATTR_TIMESLOTS]
+            ],
+        }
 
     async def async_added_to_hass(self):
         """Connect to dispatcher listening for entity data notifications."""
@@ -526,6 +657,7 @@ class ScheduleEntity(ToggleEntity):
         self._timer_handler = TimerHandler(self.hass, self.schedule_id)
         self._action_handler = ActionHandler(self.hass, self.schedule_id)
         _LOGGER.debug("added to hass")
+        self.added_event.set()
 
     async def async_turn_off(self):
         """turn off a schedule"""
@@ -578,29 +710,86 @@ class ScheduleEntity(ToggleEntity):
 
         self.async_write_ha_state()
 
-    async def async_service_run_action(self, time=None, skip_conditions=False):
+    def _check_skippable(self):
+        """raise if the schedule is not running, so skipping has no meaning"""
+        if not self.schedule[const.ATTR_ENABLED] or self._state in [
+            STATE_OFF,
+            const.STATE_COMPLETED,
+        ]:
+            raise ServiceValidationError(
+                "{} is turned off or completed".format(self.entity_id)
+            )
+
+    async def _async_set_skip(self, skip):
+        """store the skipped occurrence and recalculate the timer.
+
+        Deliberately not an edit of the schedule: that would run the actions of
+        the active timeslot again."""
+        store = await async_get_registry(self.hass)
+        store.async_update_schedule(self.schedule_id, {const.ATTR_SKIP: skip})
+        self.schedule = store.async_get_schedule(self.schedule_id)
+        self._timer_handler.skip = skip
+        await self._timer_handler.async_start_timer()
+
+    async def async_service_skip_next(self):
+        """skip the next start of a timeslot"""
+        self._check_skippable()
+        if self._timer_handler.skipped_trigger() is not None:
+            # already skipping, don't skip a second one
+            return
+
+        upcoming = self._timer_handler.upcoming_start()
+        if upcoming is None:
+            raise ServiceValidationError(
+                "{} has no upcoming run to skip".format(self.entity_id)
+            )
+        (start, timestamp) = upcoming
+        await self._async_set_skip(
+            {"date": timestamp.date().isoformat(), "start": start}
+        )
+
+    async def async_service_cancel_skip(self):
+        """undo skip_next"""
+        self._check_skippable()
+        if self._timer_handler.skipped_trigger() is None:
+            raise ServiceValidationError(
+                "{} has no skipped run to restore".format(self.entity_id)
+            )
+        await self._async_set_skip(None)
+
+    async def async_service_run_action(
+        self, time=None, skip_conditions=False, timeslot=None
+    ):
         """Manually trigger the execution of the actions of a timeslot"""
 
-        now = dt_util.as_local(dt_util.utcnow())
-        if time is not None:
-            now = now.replace(hour=time.hour, minute=time.minute, second=time.second)
-
-        (slot, ts) = self._timer_handler.current_timeslot(now)
-
-        if (
-            slot is None
-            and time is None
-            and len(self.schedule[const.ATTR_TIMESLOTS]) == 1
-        ):
-            slot = 0
-
-        if slot is None:
-            _LOGGER.info(
-                "Schedule {} has no active timeslot at {}".format(
-                    self.entity_id, now.strftime("%H:%M:%S")
+        if timeslot is not None:
+            if timeslot >= len(self.schedule[const.ATTR_TIMESLOTS]):
+                raise ServiceValidationError(
+                    "{} has no timeslot {}".format(self.entity_id, timeslot)
                 )
-            )
-            return
+            slot = timeslot
+        else:
+            now = dt_util.as_local(dt_util.utcnow())
+            if time is not None:
+                now = now.replace(hour=time.hour, minute=time.minute, second=time.second)
+
+            # running manually also works in a skipped timeslot
+            (slot, ts) = self._timer_handler.current_timeslot(now, apply_skip=False)
+
+            if (
+                slot is None
+                and time is None
+                and len(self.schedule[const.ATTR_TIMESLOTS]) == 1
+            ):
+                slot = 0
+
+            if slot is None:
+                _LOGGER.info(
+                    "Schedule {} has no active timeslot at {}".format(
+                        self.entity_id, now.strftime("%H:%M:%S")
+                    )
+                )
+                return
 
         schedule = dict(self.schedule[const.ATTR_TIMESLOTS][slot])
         if skip_conditions:

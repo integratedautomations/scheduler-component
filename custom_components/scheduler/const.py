@@ -54,6 +54,9 @@ SERVICE_COPY = "copy"
 SERVICE_DISABLE_ALL = "disable_all"
 SERVICE_ENABLE_ALL = "enable_all"
 SERVICE_RELOAD_STORAGE = "reload_storage"
+SERVICE_GET = "get"
+SERVICE_SKIP_NEXT = "skip_next"
+SERVICE_CANCEL_SKIP = "cancel_skip"
 
 OffsetTimePattern = re.compile(r"^([a-z]+)([-|\+]{1})([0-9:]+)$")
 DatePattern = re.compile(r"^[0-9]+\-[0-9]+\-[0-9]+$")
@@ -70,6 +73,10 @@ ATTR_TAGS = "tags"
 ATTR_SCHEDULES = "schedules"
 ATTR_START_DATE = "start_date"
 ATTR_END_DATE = "end_date"
+# the single skipped occurrence of a schedule: {"date": ..., "start": ...}
+ATTR_SKIP = "skip"
+ATTR_SKIPPED_TRIGGER = "skipped_trigger"
+ATTR_TIMESLOT = "timeslot"
 
 EVENT_TIMER_FINISHED = "scheduler_timer_finished"
 EVENT_TIMER_UPDATED = "scheduler_timer_updated"

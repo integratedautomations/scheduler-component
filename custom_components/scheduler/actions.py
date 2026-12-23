@@ -464,6 +464,16 @@ def validate_condition(hass: HomeAssistant, condition: dict, *args):
     return result
 
 
+def conditions_met(hass: HomeAssistant, conditions: list, condition_type: str) -> bool:
+    """evaluate the conditions of a timeslot against the current state.
+
+    "and" requires all of them, anything else requires any of them."""
+    if not conditions:
+        return True
+    check = all if condition_type == const.CONDITION_TYPE_AND else any
+    return check(validate_condition(hass, item) for item in conditions)
+
+
 def action_has_effect(action: dict, hass: HomeAssistant):
     """check if action has an effect on the entity"""
     if ATTR_ENTITY_ID not in action:
@@ -857,19 +867,9 @@ class ActionQueue:
         self.queue_busy = True
 
         # verify conditions
-        conditions_passed = (
-            (
-                all(validate_condition(self.hass, item) for item in self._conditions)
-                if self._condition_type == const.CONDITION_TYPE_AND
-                else any(
-                    validate_condition(self.hass, item) for item in self._conditions
-                )
-            )
-            if len(self._conditions)
-            else True
-        )
+        passed = conditions_met(self.hass, self._conditions, self._condition_type)
 
-        if not conditions_passed and len(self._queue):
+        if not passed and len(self._queue):
             _LOGGER.debug(
                 "[{}]: Conditions have failed, skipping execution of actions".format(
                     self.id

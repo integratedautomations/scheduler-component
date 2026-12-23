@@ -36,6 +36,18 @@ def has_sun(time_str: str):
     return const.OffsetTimePattern.match(time_str)
 
 
+def time_key(time_str):
+    """canonical form of a time string, so that "16:00" equals "16:00:00" """
+    if time_str is None:
+        return ""
+    res = has_sun(time_str)
+    if res:
+        return "{}{}{}".format(
+            res.group(1), res.group(2), dt_util.parse_time(res.group(3))
+        )
+    return str(dt_util.parse_time(time_str))
+
+
 def is_same_day(dateA: datetime.datetime, dateB: datetime.datetime):
     return dateA.date() == dateB.date()
 
@@ -81,6 +93,9 @@ class TimerHandler:
         self.slot_queue = []
         self.timestamps = []
         self.current_slot = None
+        # the skipped occurrence, {"date": ..., "start": ...}
+        self.skip = None
+        self._skip_timer = None
 
         self.hass.loop.create_task(self.async_reload_data())
 
@@ -105,11 +120,15 @@ class TimerHandler:
             dict((k, slot[k]) for k in [const.ATTR_START, const.ATTR_STOP] if k in slot)
             for slot in data[const.ATTR_TIMESLOTS]
         ]
+        self.skip = data.get(const.ATTR_SKIP)
         await self.async_start_timer()
 
     async def async_unload(self):
         """unload a timer class object"""
         await self.async_stop_timer()
+        # not part of async_stop_timer: a skip stays pending while the timer
+        # is paused after being triggered
+        self.async_stop_skip_timer()
         self._update_listener()
         self._next_trigger = None
 
@@ -117,11 +136,12 @@ class TimerHandler:
         [current_slot, timestamp_end] = self.current_timeslot()
         [next_slot, timestamp_next] = self.next_timeslot()
 
+        # (time string, is it the start of a timeslot)
         self._watched_times = []
         if timestamp_next is not None:
-            self._watched_times.append(self._timeslots[next_slot][const.ATTR_START])
+            self._watched_times.append((self._timeslots[next_slot][const.ATTR_START], True))
         if timestamp_end is not None:
-            self._watched_times.append(self._timeslots[current_slot][const.ATTR_STOP])
+            self._watched_times.append((self._timeslots[current_slot][const.ATTR_STOP], False))
 
         # the next trigger time is next slot or end of current slot (whichever comes first)
         timestamp = find_closest_from_now([timestamp_end, timestamp_next])
@@ -139,10 +159,13 @@ class TimerHandler:
         await self.async_start_sun_tracker()
         now = dt_util.as_local(dt_util.utcnow())
 
-        if timestamp is not None:
-            if self._timer:
-                self._timer()
+        # with a skip there may be no next occurrence at all, in which case
+        # the previous timer must not be left running
+        if self._timer and (timestamp is not None or self.skip):
+            self._timer()
+            self._timer = None
 
+        if timestamp is not None:
             if (timestamp - now).total_seconds() < 0:
                 self._timer = None
                 _LOGGER.debug(
@@ -157,7 +180,82 @@ class TimerHandler:
                 _LOGGER.debug("Timer of {} set for {}".format(self.id, timestamp))
                 await self.async_start_workday_tracker()
 
+        self.async_start_skip_timer()
         async_dispatcher_send(self.hass, const.EVENT_TIMER_UPDATED, self.id)
+
+    @callback
+    def async_start_skip_timer(self):
+        """set a timer at the skipped time, to clear the skipped_trigger"""
+        self.async_stop_skip_timer()
+        skipped = self.skipped_trigger()
+        if skipped is None:
+            return
+
+        async def async_skip_expired(_now):
+            self._skip_timer = None
+            if not self._timer_is_endpoint and self._next_trigger == skipped:
+                # another timeslot starts at this very moment, leave it to the
+                # main timer
+                return
+            await self.async_start_timer()
+
+        self._skip_timer = async_track_point_in_time(
+            self.hass, async_skip_expired, skipped
+        )
+
+    @callback
+    def async_stop_skip_timer(self):
+        """stop the timer of the skipped time"""
+        if self._skip_timer:
+            self._skip_timer()
+            self._skip_timer = None
+
+    def _is_skipped(self, time_str: str, ts: datetime.datetime) -> bool:
+        """check whether this occurrence of a start time is the skipped one"""
+        return bool(
+            self.skip
+            and ts is not None
+            and ts.date().isoformat() == self.skip["date"]
+            and time_key(time_str) == time_key(self.skip["start"])
+        )
+
+    def next_start(self, time_str: str, now: datetime.datetime = None):
+        """next occurrence of a timeslot start, passing over the skipped one.
+
+        Returns None if the skipped occurrence was the last one."""
+        if now is None:
+            now = dt_util.as_local(dt_util.utcnow())
+        ts = self.calculate_timestamp(time_str, now)
+        if not self._is_skipped(time_str, ts) or ts <= now:
+            return ts
+        later = self.calculate_timestamp(time_str, ts + datetime.timedelta(seconds=1))
+        # past the end date the calculation walks back to an earlier occurrence
+        return later if later is not None and later > ts else None
+
+    def upcoming_start(self):
+        """(time string, timestamp) of the first timeslot start in the future,
+        disregarding any skip. None if there is none."""
+        now = dt_util.as_local(dt_util.utcnow())
+        upcoming = []
+        for slot in self._timeslots:
+            ts = self.calculate_timestamp(slot[const.ATTR_START], now)
+            if ts is not None and ts > now:
+                upcoming.append((ts, slot[const.ATTR_START]))
+        if not upcoming:
+            return None
+        (ts, time_str) = min(upcoming, key=lambda x: x[0])
+        return (time_str, ts)
+
+    def skipped_trigger(self):
+        """timestamp of the skipped start, while it is still in the future"""
+        if not self.skip:
+            return None
+        now = dt_util.as_local(dt_util.utcnow())
+        for slot in self._timeslots:
+            ts = self.calculate_timestamp(slot[const.ATTR_START], now)
+            if self._is_skipped(slot[const.ATTR_START], ts) and ts > now:
+                return ts
+        return None
 
     async def async_stop_timer(self):
         """stop the timer"""
@@ -171,7 +269,7 @@ class TimerHandler:
         """check for changes in the sun sensor"""
         if (
             self._next_trigger is not None
-            and any(has_sun(x) for x in self._watched_times)
+            and any(has_sun(x) for (x, _) in self._watched_times)
         ) or (
             self._next_trigger is None
             and all(has_sun(x[const.ATTR_START]) for x in self._timeslots)
@@ -192,7 +290,8 @@ class TimerHandler:
                     await self.async_start_timer()
                     return
                 ts = find_closest_from_now(
-                    self.calculate_timestamp(x) for x in self._watched_times
+                    self.next_start(x) if is_start else self.calculate_timestamp(x)
+                    for (x, is_start) in self._watched_times
                 )
                 if not ts or not self._next_trigger:
                     # sun entity became unavailable (or other corner case)
@@ -421,7 +520,7 @@ class TimerHandler:
         now = dt_util.as_local(dt_util.utcnow())
         # calculate next start of all timeslots
         timestamps = [
-            self.calculate_timestamp(slot[const.ATTR_START], now)
+            self.next_start(slot[const.ATTR_START], now)
             for slot in self._timeslots
         ]
 
@@ -436,7 +535,9 @@ class TimerHandler:
         for i in range(len(timestamps)):
             if timestamps[i] is None:
                 slot_order.remove(i)
-        timestamps = [e for e in timestamps if e is not None]
+        # the list stays indexed by slot number, so only drop it as a whole
+        if not slot_order:
+            timestamps = []
 
         self.slot_queue = slot_order
         self.timestamps = timestamps
@@ -445,7 +546,7 @@ class TimerHandler:
 
         return (next_slot, timestamps[next_slot] if next_slot is not None else None)
 
-    def current_timeslot(self, now: datetime.datetime = None):
+    def current_timeslot(self, now: datetime.datetime = None, apply_skip: bool = True):
         """calculate the end of the timeslot that is overlapping now"""
         if now is None:
             now = dt_util.as_local(dt_util.utcnow())
@@ -474,6 +575,17 @@ class TimerHandler:
                     timestamps.append(
                         self.calculate_timestamp(ts.strftime("%H:%M:%S"), now)
                     )
+
+        # leave out a timeslot whose occurrence ending then was skipped
+        if apply_skip and self.skip:
+            for i, slot in enumerate(self._timeslots):
+                if timestamps[i] is None:
+                    continue
+                start = self.calculate_timestamp(
+                    slot[const.ATTR_START], timestamps[i] - datetime.timedelta(days=1)
+                )
+                if self._is_skipped(slot[const.ATTR_START], start):
+                    timestamps[i] = None
 
         # calculate timeslot that will end soonest
         remaining = [

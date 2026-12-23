@@ -136,6 +136,7 @@ class ScheduleEntry:
     repeat_type = attr.ib(type=str, default=None)
     name = attr.ib(type=str, default=None)
     enabled = attr.ib(type=bool, default=True)
+    skip = attr.ib(type=dict, default=None)
 
 
 @attr.s(slots=True, frozen=True)
@@ -274,6 +275,7 @@ class ScheduleStorage:
                         repeat_type=entry[const.ATTR_REPEAT_TYPE],
                         name=entry[ATTR_NAME],
                         enabled=entry[const.ATTR_ENABLED],
+                        skip=entry.get(const.ATTR_SKIP),
                     )
 
             if "tags" in data:
@@ -316,6 +318,7 @@ class ScheduleStorage:
                 const.ATTR_REPEAT_TYPE: entry.repeat_type,
                 ATTR_NAME: entry.name,
                 const.ATTR_ENABLED: entry.enabled,
+                const.ATTR_SKIP: entry.skip,
             }
             for slot in entry.timeslots:
                 timeslot = {

@@ -14,7 +14,15 @@ from homeassistant.const import (
     ATTR_ENTITY_ID,
     ATTR_NAME,
 )
-from homeassistant.core import HomeAssistant, asyncio, CoreState, callback
+from homeassistant.core import (
+    HomeAssistant,
+    asyncio,
+    CoreState,
+    ServiceCall,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_registry import async_get as get_entity_registry
@@ -29,8 +37,9 @@ from homeassistant.helpers.event import (
 )
 
 from . import const
-from .store import async_get_registry
+from .store import ScheduleEntry, async_get_registry
 from .actions import async_setup_target_listener
+from .timer import time_key
 from .websockets import async_register_websockets
 from .entity_schedules import (
     async_register_entity_schedule_websockets,
@@ -38,6 +47,39 @@ from .entity_schedules import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# how long add/copy wait for the new entity before answering
+ENTITY_ADD_TIMEOUT = 10
+
+
+def schedule_times_changed(old: ScheduleEntry, changes: dict) -> bool:
+    """whether an edit changes when a schedule runs: the start/stop times,
+    weekdays or dates. The card sends all of these on every save, so the
+    values are compared."""
+
+    def times(slots):
+        return sorted((time_key(start), time_key(stop)) for (start, stop) in slots)
+
+    if const.ATTR_TIMESLOTS in changes and times(
+        (slot.start, slot.stop) for slot in old.timeslots
+    ) != times(
+        (slot.get(const.ATTR_START), slot.get(const.ATTR_STOP))
+        for slot in changes[const.ATTR_TIMESLOTS]
+    ):
+        return True
+    if const.ATTR_WEEKDAYS in changes and set(changes[const.ATTR_WEEKDAYS]) != set(
+        old.weekdays
+    ):
+        return True
+    if (
+        const.ATTR_START_DATE in changes
+        and changes[const.ATTR_START_DATE] != old.start_date
+    ):
+        return True
+    return (
+        const.ATTR_END_DATE in changes
+        and changes[const.ATTR_END_DATE] != old.end_date
+    )
 
 
 async def async_setup(hass, config):
@@ -79,15 +121,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     await async_register_websockets(hass)
     async_register_entity_schedule_websockets(hass)
 
-    @callback
-    def service_create_schedule(service):
-        coordinator.async_create_schedule(dict(service.data))
+    async def async_created_response(schedule: ScheduleEntry) -> dict:
+        """response of add/copy, once the new entity has its final entity_id"""
+        entity = hass.data[const.DOMAIN]["schedules"][schedule.schedule_id]
+        try:
+            async with asyncio.timeout(ENTITY_ADD_TIMEOUT):
+                await entity.added_event.wait()
+        except TimeoutError:
+            _LOGGER.warning(
+                "Entity of schedule {} was not added in time".format(
+                    schedule.schedule_id
+                )
+            )
+        return {
+            const.ATTR_SCHEDULE_ID: schedule.schedule_id,
+            ATTR_ENTITY_ID: entity.entity_id,
+        }
+
+    async def async_service_create_schedule(service: ServiceCall):
+        schedule = coordinator.async_create_schedule(dict(service.data))
+        if service.return_response:
+            return await async_created_response(schedule)
 
     hass.services.async_register(
         const.DOMAIN,
         const.SERVICE_ADD,
-        service_create_schedule,
+        async_service_create_schedule,
         schema=const.ADD_SCHEDULE_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
     )
 
     @callback
@@ -110,8 +171,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         const.DOMAIN,
         const.SERVICE_EDIT,
         async_service_edit_schedule,
+        # unlike the card's edit view, leaving out a date keeps it
         schema=const.EDIT_SCHEDULE_SCHEMA.extend(
-            {vol.Required(ATTR_ENTITY_ID): cv.string}
+            {
+                vol.Required(ATTR_ENTITY_ID): cv.string,
+                vol.Optional(const.ATTR_START_DATE): const.validate_date,
+                vol.Optional(const.ATTR_END_DATE): const.validate_date,
+            }
         ),
     )
 
@@ -134,8 +200,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         schema=vol.Schema({vol.Required(ATTR_ENTITY_ID): cv.string}),
     )
 
-    @callback
-    def service_copy_schedule(service):
+    async def async_service_copy_schedule(service: ServiceCall):
         match = None
         for (schedule_id, entity) in hass.data[const.DOMAIN]["schedules"].items():
             if entity.entity_id == service.data[const.ATTR_ENTITY_ID]:
@@ -151,20 +216,49 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             if tags:
                 data[const.ATTR_TAGS] = tags
             del data[const.ATTR_SCHEDULE_ID]
+            del data[const.ATTR_SKIP]
             if ATTR_NAME in service.data:
-                data[ATTR_NAME] = service.data[ATTR_NAME].strip()
-            coordinator.async_create_schedule(data)
+                name = service.data[ATTR_NAME]
+                data[ATTR_NAME] = name.strip() if name is not None else None
+            schedule = coordinator.async_create_schedule(data)
+            if service.return_response:
+                return await async_created_response(schedule)
 
     hass.services.async_register(
         const.DOMAIN,
         const.SERVICE_COPY,
-        service_copy_schedule,
+        async_service_copy_schedule,
         schema=vol.Schema(
             {
                 vol.Required(ATTR_ENTITY_ID): cv.string,
                 vol.Optional(ATTR_NAME): vol.Any(cv.string, None),
             }
         ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    @callback
+    def async_service_get_schedules(service: ServiceCall) -> dict:
+        schedules = list(hass.data[const.DOMAIN]["schedules"].values())
+        if ATTR_ENTITY_ID in service.data:
+            by_entity_id = {entity.entity_id: entity for entity in schedules}
+            schedules = []
+            for entity_id in service.data[ATTR_ENTITY_ID]:
+                if entity_id not in by_entity_id:
+                    raise ServiceValidationError(
+                        "{} is not a schedule".format(entity_id)
+                    )
+                schedules.append(by_entity_id[entity_id])
+        return {
+            const.ATTR_SCHEDULES: [entity.async_get_details() for entity in schedules]
+        }
+
+    hass.services.async_register(
+        const.DOMAIN,
+        const.SERVICE_GET,
+        async_service_get_schedules,
+        schema=vol.Schema({vol.Optional(ATTR_ENTITY_ID): cv.entity_ids}),
+        supports_response=SupportsResponse.ONLY,
     )
 
     async def async_service_disable_all(service):
@@ -313,6 +407,7 @@ class SchedulerCoordinator(DataUpdateCoordinator):
         if res:
             self.async_assign_tags_to_schedule(res.schedule_id, tags)
             async_dispatcher_send(self.hass, const.EVENT_ITEM_CREATED, res)
+        return res
 
     @callback
     def async_edit_schedule(self, schedule_id: str, data: dict):
@@ -332,6 +427,10 @@ class SchedulerCoordinator(DataUpdateCoordinator):
             tags_updated = True
             tags = data[const.ATTR_TAGS]
             del data[const.ATTR_TAGS]
+
+        old = self.store.schedules[schedule_id]
+        if old.skip and schedule_times_changed(old, data):
+            data[const.ATTR_SKIP] = None
 
         entry = self.store.async_update_schedule(schedule_id, data)
         if tags_updated:
