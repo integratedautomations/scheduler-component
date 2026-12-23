@@ -155,11 +155,10 @@ class ScheduleEntity(ToggleEntity):
     async def async_target_registry_updated(self):
         """re-resolve dynamic targets after registry changes (debounced).
 
-        Updates the resolved `entities` state attribute, and re-queues the
-        actions of the currently active timeslot so entities that newly
-        joined a targeted area/floor/label/device are brought into the
-        scheduled state (action_has_effect prevents redundant service calls
-        for entities that are already in the desired state)."""
+        Updates the resolved `entities` state attribute, and runs the actions
+        of the currently active timeslot for entities that newly joined a
+        targeted area/floor/label/device, so they are brought into the
+        scheduled state. Entities that were already targeted are left alone."""
         if not self._has_dynamic_target():
             return
 
@@ -172,7 +171,7 @@ class ScheduleEntity(ToggleEntity):
                     self.schedule_id
                 )
             )
-            await self._action_handler.async_queue_actions(
+            await self._action_handler.async_update_targets(
                 self.schedule[const.ATTR_TIMESLOTS][self._current_slot]
             )
 

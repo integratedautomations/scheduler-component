@@ -509,24 +509,111 @@ class ActionHandler:
         self._queues = {}
         self._timer = None
         self.id = schedule_id
+        # the actions queued last and the entities they resolved to, used by
+        # async_update_targets to tell which entities joined a target since
+        self._queued_actions = None
+        self._known_targets = {}
 
         async_dispatcher_connect(
             self.hass, "action_queue_finished", self.async_cleanup_queues
         )
+
+    @callback
+    def _expand_actions(self, actions: list) -> dict:
+        """expand each action's target (entities/devices/areas/floors/labels)
+        into concrete per-entity actions.
+
+        Keyed by (action index, entity). The entity is identified by its
+        registry ID where it has one, so a renamed entity stays the same."""
+        entity_reg = er.async_get(self.hass)
+        output = {}
+        for idx, action in enumerate(actions):
+            for expanded in expand_action_target(self.hass, action):
+                entity_id = expanded.get(ATTR_ENTITY_ID)
+                entry = entity_reg.async_get(entity_id) if entity_id else None
+                output[(idx, entry.id if entry else entity_id)] = expanded
+        return output
+
+    async def async_update_targets(self, data: ScheduleEntry):
+        """apply registry changes to the timeslot that is currently active.
+
+        Runs the actions only for entities that joined a target since the
+        actions were queued, and drops pending actions of entities that left.
+        Entities that were already targeted are not touched, so changes made
+        to them by hand (or by other automations) are kept."""
+        actions = data[const.ATTR_ACTIONS]
+        expanded = self._expand_actions(actions)
+
+        if self._queued_actions != actions:
+            # these actions were not queued before, so it is unknown which
+            # entities are new: only remember the current ones
+            self._queued_actions = actions
+            self._known_targets = {
+                key: item.get(ATTR_ENTITY_ID) for (key, item) in expanded.items()
+            }
+            return
+
+        # drop pending actions of entities that are no longer targeted. A
+        # renamed entity is treated as new if its actions were still pending
+        current = {item.get(ATTR_ENTITY_ID) for item in expanded.values()}
+        for key in list(self._queues.keys()):
+            queue = self._queues.get(key)
+            if queue is None or not queue.action_entities:
+                continue
+            # queues added below are keyed by (action index, entity)
+            left_action = isinstance(key, tuple) and key not in expanded
+            if queue.action_entities & current and not left_action:
+                continue
+            self._queues.pop(key)
+            await queue.async_clear()
+            if not left_action:
+                self._known_targets = {
+                    k: v
+                    for (k, v) in self._known_targets.items()
+                    if v not in queue.action_entities
+                }
+
+        added = {k: v for (k, v) in expanded.items() if k not in self._known_targets}
+        self._known_targets = {
+            key: item.get(ATTR_ENTITY_ID) for (key, item) in expanded.items()
+        }
+
+        queues = []
+        for (key, item) in added.items():
+            _LOGGER.debug(
+                "[{}]: Entity {} has joined the target, proceed with actions".format(
+                    self.id, item.get(ATTR_ENTITY_ID)
+                )
+            )
+            queue = ActionQueue(
+                self.hass,
+                self.id,
+                data[CONF_CONDITIONS],
+                data[const.ATTR_CONDITION_TYPE],
+                data[const.ATTR_TRACK_CONDITIONS],
+            )
+            for action in parse_service_call(item):
+                queue.add_action(action)
+            # the entity may already have a queue for another action, which
+            # must not run again: keep the new one separate
+            self._queues[key] = queue
+            queues.append(queue)
+
+        for queue in queues:
+            await queue.async_start(False)
 
     async def async_queue_actions(self, data: ScheduleEntry, skip_initial_execution = False):
         """add new actions to queue"""
         await self.async_empty_queue()
 
         conditions = data[CONF_CONDITIONS]
-        # expand each action's target (entities/devices/areas/floors/labels)
-        # into concrete per-entity actions at execution time
-        actions = [
-            e
-            for x in data[const.ATTR_ACTIONS]
-            for expanded in expand_action_target(self.hass, x)
-            for e in parse_service_call(expanded)
-        ]
+        # targets are resolved at execution time
+        expanded = self._expand_actions(data[const.ATTR_ACTIONS])
+        self._queued_actions = data[const.ATTR_ACTIONS]
+        self._known_targets = {
+            key: item.get(ATTR_ENTITY_ID) for (key, item) in expanded.items()
+        }
+        actions = [e for item in expanded.values() for e in parse_service_call(item)]
         condition_type = data[const.ATTR_CONDITION_TYPE]
         track_conditions = data[const.ATTR_TRACK_CONDITIONS]
 
@@ -624,6 +711,11 @@ class ActionQueue:
                 and condition[ATTR_ENTITY_ID] not in self._condition_entities
             ):
                 self._condition_entities.append(condition[ATTR_ENTITY_ID])
+
+    @property
+    def action_entities(self) -> set:
+        """entities targeted by the actions in this queue"""
+        return set(self._action_entities)
 
     def add_action(self, action: dict):
         """add an action to the queue"""
